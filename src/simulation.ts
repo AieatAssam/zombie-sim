@@ -451,6 +451,7 @@ export class Simulation {
   private hordeCenters: { x: number; z: number; count: number }[] = [];
   private lastHordeSurgeLevel = 0;
   private fireTimers: Map<number, { x: number; z: number; timeLeft: number }> = new Map();
+  private entityGroups: ({ source: Entity[]; size: number } & Record<EntityType, Entity[]>) | null = null;
   private helicopterTimer = 30 + Math.random() * 20;
   helicopterActive = false;
   helicopterSx = 0; helicopterSz = 0; helicopterEx = 0; helicopterEz = 0;
@@ -727,6 +728,7 @@ export class Simulation {
 
   private convertCivilianToZombie(e: Entity): void {
     e.type = 'zombie';
+    this.entityGroups = null;
     e.speed = ZOMBIE_SPEED_BASE + Math.random() * ZOMBIE_SPEED_RANGE;
     e.color = '#33ff33';
     e.state = 'hunting';
@@ -2187,13 +2189,26 @@ export class Simulation {
     return true;
   }
 
+  /**
+   * Entities of one type, in list order. findNearest runs several times per
+   * entity per tick, so the split is kept until the list or a type changes.
+   */
+  private entitiesOfType(type: EntityType): Entity[] {
+    const { entities } = this.state;
+    let groups = this.entityGroups;
+    if (!groups || groups.source !== entities || groups.size !== entities.length) {
+      groups = this.entityGroups = { source: entities, size: entities.length, civilian: [], zombie: [], military: [] };
+      for (const e of entities) groups[e.type].push(e);
+    }
+    return groups[type];
+  }
+
   private findNearest(e: Entity, range: number, type: EntityType): Entity | null {
     let best: Entity | null = null;
     let bestD2 = range * range;
     const ex = e.x, ez = e.z;
-    for (const o of this.state.entities) {
+    for (const o of this.entitiesOfType(type)) {
       if (o.id === e.id || o.state === 'dead') continue;
-      if (o.type !== type) continue;
       const dx = o.x - ex, dz = o.z - ez;
       const d2 = dx * dx + dz * dz;
       if (d2 < bestD2) { bestD2 = d2; best = o; if (d2 < 1) break; }
