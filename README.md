@@ -114,7 +114,7 @@ The legend (press L) now includes:
 - **Population chart** — real-time canvas graph (civilians blue fill, zombies green fill, military red line)
 - **Event log** — scrollable feed with type-coloured entries (zombie/green, death/red, info/white, warning/yellow, military/magenta), auto-scrolls
 - **Death breakdown** — separate counters for starved, turned, and killed by military
-- **Speed slider** — 0.5× to 100× simulation speed
+- **Speed slider** — 0.5× to 16× simulation speed. ⏳ appears when the simulation can't keep up
 - **Stat alerts** — zombie counter pulses red when zombies outnumber survivors
 
 ### UI: Notifications & Overlays
@@ -279,7 +279,7 @@ CH = min(100,
 Flat 0% when zombies ≤ 10.
 
 ## 💡 Observing Tips
-- Speed up to **5–20×** during quiet periods
+- Speed up to **5–16×** during quiet periods
 - Click any entity to inspect its current state (military ammo, civilian hunger, turn timer)
 - Press **L** to toggle the legend
 - **Bitten civilians** take 6–10 seconds to turn. Look for green mist and the ☠ skull — you have a real window to watch military save them
