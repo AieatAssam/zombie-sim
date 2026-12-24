@@ -631,35 +631,11 @@ renderer.renderer.domElement.addEventListener('click', (event: MouseEvent) => {
 
   raycasterLocal.setFromCamera(mouseLocal, renderer.camera);
 
-  const objects: THREE.Object3D[] = [];
-  for (const group of renderer['entityMeshes'].values()) {
-    objects.push(group);
-  }
-
-  const intersects = raycasterLocal.intersectObjects(objects, true);
-
-  if (intersects.length > 0) {
-    const hitObject = intersects[0].object;
-    let group: THREE.Object3D = hitObject;
-    while (group.parent && group.parent.type !== 'Scene') {
-      group = group.parent;
-    }
-
-    let foundId: number | null = null;
-    for (const [id, g] of renderer['entityMeshes'].entries()) {
-      if (g === group || g === group.parent) {
-        foundId = id;
-        break;
-      }
-    }
-
-    if (foundId !== null) {
-      const entity = sim.state.entities.find(e => e.id === foundId);
-      if (entity) {
-        showEntityPopup(entity, event.clientX, event.clientY);
-        return;
-      }
-    }
+  const pickedId = renderer.pickEntity(raycasterLocal);
+  const entity = sim.state.entities.find(e => e.id === pickedId);
+  if (entity) {
+    showEntityPopup(entity, event.clientX, event.clientY);
+    return;
   }
 
   entityPopup.classList.remove('active');

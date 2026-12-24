@@ -5,7 +5,191 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { SimulationState, Entity } from './simulation';
+
+/** A round stain on the ground. */
+interface Splat { x: number; y: number; z: number; size: number; color: THREE.Color; opacity: number }
+
+/** How one instance looks. Anything left out keeps the material's own value. */
+interface Look {
+  color?: THREE.ColorRepresentation;
+  opacity?: number;
+  emissive?: THREE.ColorRepresentation;
+  emissiveIntensity?: number;
+  roughness?: number;
+  metalness?: number;
+}
+
+/**
+ * Three.js only varies position and colour per instance. This also lets each
+ * instance have its own glow, opacity, roughness and metalness.
+ */
+function patchInstanceShader(shader: { vertexShader: string; fragmentShader: string }): void {
+  shader.vertexShader = shader.vertexShader
+    .replace('#include <common>', `#include <common>
+      attribute vec4 instanceGlow;
+      attribute vec2 instanceSurface;
+      varying vec4 vInstanceGlow;
+      varying vec2 vInstanceSurface;`)
+    .replace('#include <begin_vertex>', `#include <begin_vertex>
+      vInstanceGlow = instanceGlow;
+      vInstanceSurface = instanceSurface;`);
+  shader.fragmentShader = shader.fragmentShader
+    .replace('#include <common>', `#include <common>
+      varying vec4 vInstanceGlow;
+      varying vec2 vInstanceSurface;`)
+    .replace('vec4( diffuse, opacity )', 'vec4( diffuse, vInstanceGlow.a )')
+    .replace('totalEmissiveRadiance = emissive;', 'totalEmissiveRadiance = vInstanceGlow.rgb;')
+    .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = vInstanceSurface.x;')
+    .replace('#include <metalnessmap_fragment>', 'float metalnessFactor = vInstanceSurface.y;');
+}
+
+type BatchMaterial = THREE.MeshStandardMaterial | THREE.MeshBasicMaterial;
+
+/** Many copies of one shape, drawn in a single draw call. */
+class Batch {
+  readonly mesh: THREE.InstancedMesh<THREE.BufferGeometry, BatchMaterial>;
+  private capacity = 0;
+  private glow!: THREE.InstancedBufferAttribute;
+  private surface!: THREE.InstancedBufferAttribute;
+  private readonly baseColor: THREE.Color;
+  private readonly tmp = new THREE.Color();
+
+  constructor(private scene: THREE.Scene, geometry: THREE.BufferGeometry, material: BatchMaterial) {
+    this.baseColor = material.color.clone();
+    material.color.set(0xffffff); // colour comes from each instance
+    material.onBeforeCompile = patchInstanceShader;
+    this.mesh = new THREE.InstancedMesh(geometry, material, 0);
+    this.mesh.frustumCulled = false; // instances move and cover the whole city
+    this.grow(16);
+    this.clear();
+    scene.add(this.mesh);
+  }
+
+  private grow(capacity: number): void {
+    const resize = (old: THREE.BufferAttribute | null | undefined, size: number) => {
+      const array = new Float32Array(capacity * size);
+      if (old) array.set(old.array);
+      return new THREE.InstancedBufferAttribute(array, size).setUsage(THREE.DynamicDrawUsage);
+    };
+    // Free the old GPU buffers before replacing them
+    this.mesh.dispose();
+    this.mesh.geometry.dispose();
+    this.mesh.instanceMatrix = resize(this.mesh.instanceMatrix, 16);
+    this.mesh.instanceColor = resize(this.mesh.instanceColor, 3);
+    this.glow = resize(this.glow, 4);
+    this.surface = resize(this.surface, 2);
+    this.mesh.geometry.setAttribute('instanceGlow', this.glow);
+    this.mesh.geometry.setAttribute('instanceSurface', this.surface);
+    this.capacity = capacity;
+  }
+
+  clear(): void {
+    this.mesh.count = 0;
+    this.mesh.visible = false;
+  }
+
+  /** Add an instance and return its index. */
+  add(matrix: THREE.Matrix4, look: Look = {}): number {
+    const i = this.mesh.count;
+    if (i === this.capacity) this.grow(this.capacity * 2);
+    this.mesh.count++;
+    this.mesh.visible = true;
+    this.set(i, matrix, look);
+    return i;
+  }
+
+  set(i: number, matrix: THREE.Matrix4, look: Look = {}): void {
+    this.mesh.setMatrixAt(i, matrix);
+    this.mesh.setColorAt(i, look.color === undefined ? this.baseColor : this.tmp.set(look.color));
+    this.mesh.instanceMatrix.needsUpdate = true;
+    this.mesh.instanceColor!.needsUpdate = true;
+
+    const mat = this.mesh.material;
+    if (mat instanceof THREE.MeshStandardMaterial) {
+      this.setGlow(i, look.emissive ?? mat.emissive, look.emissiveIntensity ?? mat.emissiveIntensity, look.opacity ?? mat.opacity);
+      this.surface.setXY(i, look.roughness ?? mat.roughness, look.metalness ?? mat.metalness);
+      this.surface.needsUpdate = true;
+    } else {
+      this.setGlow(i, 0x000000, 0, look.opacity ?? mat.opacity);
+    }
+  }
+
+  setGlow(i: number, emissive: THREE.ColorRepresentation, intensity: number, opacity: number): void {
+    const c = this.tmp.set(emissive).multiplyScalar(intensity);
+    this.glow.setXYZW(i, c.r, c.g, c.b, opacity);
+    this.glow.needsUpdate = true;
+  }
+
+  hide(i: number): void {
+    this.mesh.setMatrixAt(i, new THREE.Matrix4().makeScale(0, 0, 0));
+    this.mesh.instanceMatrix.needsUpdate = true;
+  }
+
+  dispose(): void {
+    this.scene.remove(this.mesh);
+    this.mesh.dispose();
+    this.mesh.geometry.dispose();
+    this.mesh.material.map?.dispose();
+    this.mesh.material.dispose();
+  }
+}
+
+const UP = new THREE.Vector3(0, 1, 0);
+const placeMatrix = new THREE.Matrix4();
+const placePos = new THREE.Vector3();
+const placeRot = new THREE.Quaternion();
+const placeScale = new THREE.Vector3();
+
+/** Position, size and turn for one instance. The result is reused by the next call. */
+function place(x: number, y: number, z: number, sx = 1, sy = 1, sz = 1, turn = 0): THREE.Matrix4 {
+  return placeMatrix.compose(placePos.set(x, y, z), placeRot.setFromAxisAngle(UP, turn), placeScale.set(sx, sy, sz));
+}
+
+/** Lay a flat shape on the ground, facing up. */
+function flat<T extends THREE.BufferGeometry>(geometry: T): T {
+  return geometry.rotateX(-Math.PI / 2);
+}
+
+/** A flat quad with its own colour and opacity, for merging several into one shape. */
+function tintedQuad(w: number, h: number, y: number, color: number, opacity: number): THREE.BufferGeometry {
+  const geom = new THREE.PlaneGeometry(w, h).translate(0, y, 0);
+  const c = new THREE.Color(color);
+  const rgba = Array.from({ length: geom.attributes.position.count }, () => [c.r, c.g, c.b, opacity]).flat();
+  return geom.setAttribute('color', new THREE.Float32BufferAttribute(rgba, 4));
+}
+
+/** Zombies swell and shrink slightly. */
+function zombieSize(e: Entity, time: number): number {
+  return 1 + Math.sin(time * 1.5 + e.id) * 0.04;
+}
+
+/** Round badge with a symbol, shown above an entity's head. */
+function badgeTexture(symbol: string, background: string, color: string, fontSize: number, y = 34): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 64;
+  canvas.height = 64;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = background;
+  ctx.beginPath();
+  ctx.arc(32, 32, 28, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = color;
+  ctx.font = `bold ${fontSize}px sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(symbol, 32, y);
+  return new THREE.CanvasTexture(canvas);
+}
+
+const WINDOW_GLOW = new THREE.Color(0xffcc66); // warm yellow-orange
+
+// Draw order for see-through things. Anything not listed is on the ground and goes first.
+const ORDER_WINDOW_FRAME = 1;
+const ORDER_WINDOW_PANE = 2;
+const ORDER_AIR = 3;     // particles, tracers, night overlay
+const ORDER_LABEL = 4;   // badges and occupant counts, always on top
 
 export class Renderer3D {
   renderer: THREE.WebGLRenderer;
@@ -15,20 +199,24 @@ export class Renderer3D {
   composer: EffectComposer;
   container: HTMLElement;
 
-  private entityMeshes: Map<number, THREE.Group> = new Map();
-  private buildingMeshes: THREE.Mesh[] = [];
-  private windowGlows: { mesh: THREE.Mesh; baseEmissive: number; x: number; z: number; buildingId: number }[] = [];
-  // Extra window parts (frames, rights, sills) not tracked in windowGlows
-  private windowExtraParts: THREE.Mesh[] = [];
-  private roadMeshes: THREE.Mesh[] = [];
-  private parkMeshes: THREE.Mesh[] = [];
-  private treeMeshes: THREE.Mesh[] = [];
-  private bushMeshes: THREE.Mesh[] = [];
-  private debrisDots: THREE.Mesh[] = [];
-  private wallMeshes: THREE.Mesh[] = [];
+  // Entities drawn last frame, used for clicks and to notice zombie deaths
+  private shownEntities: Map<number, { type: Entity['type']; x: number; z: number }> = new Map();
+
+  // City — rebuilt on every reset
+  private cityBatches: Batch[] = [];
+  private cityLines: THREE.LineSegments[] = [];
+  private buildingBodies: Batch | null = null;
+  private buildingRoofs: Batch | null = null;
+  private windowFrames: Batch | null = null;
+  private windowPanes: Batch | null = null;
+  // Index is the window's instance in both window batches
+  private windows: { index: number; baseEmissive: number; x: number; z: number; buildingId: number }[] = [];
   private specialBuildingLights: THREE.Mesh[] = [];
-  // Roof occupant indicators: small blue dots directly on building roof
-  private buildingOccupantDots: Map<number, THREE.Mesh[]> = new Map();
+
+  // Roof occupant indicators: dots directly on building roof, plus a count above
+  private occupantDots: Batch;
+  private occupantLabels: Map<number, THREE.Sprite> = new Map();
+  private occupantLabelTextures: Map<number, THREE.CanvasTexture> = new Map();
 
   private ambient: THREE.AmbientLight;
   private directional: THREE.DirectionalLight;
@@ -53,40 +241,21 @@ export class Renderer3D {
   private nightOverlay: THREE.Mesh;
   private gridHelper: THREE.GridHelper;
 
-  // Road markings
-  private roadMarkings: THREE.Line[] = [];
-  private roadCurbLines: THREE.Line[] = [];
-  private crosswalkMeshes: THREE.Mesh[] = [];
-
   // Shoot tracer lines with per-tracer fade metadata
   private tracers: THREE.Line[] = [];
 
-  // Blood decals
-  private bloodDecals: THREE.Mesh[] = [];
+  // Blood decals and corpse blood pools share one batch
+  private bloodBatch: Batch;
+  private bloodDecals: Splat[] = [];
   private decalCount = 0;
-
-  // Corpse/skeleton system
-  // Corpses: blood pool meshes on ground with fade timers
-  private corpseGroups: THREE.Mesh[] = [];
-  private corpseTimers: number[] = [];
-  private previousAliveZombieIds: Set<number> = new Set();
+  private corpses: (Splat & { timeLeft: number })[] = [];
 
   // No screen shake (removed for performance)
 
-  // Starving civilians shake offset tracking
-  private starvingShakeOffsets: Map<number, number> = new Map();
-  private starvingExclamationSprites: Map<number, THREE.Sprite> = new Map();
-
-  // Entity geometry caches
-  private civilianGeom: THREE.BufferGeometry;
-  private civilianHeadGeom: THREE.BufferGeometry | null;
-  private zombieGeom: THREE.BufferGeometry;
-  private militaryGeom: THREE.BufferGeometry;
-  // Building light meshes at night
-  private buildingWindowLights: { mesh: THREE.Mesh; x: number; z: number }[] = [];
-
-  // Cached dot geometry for building occupant indicators (avoids per-frame alloc)
-  private occupantDotGeom: THREE.BufferGeometry;
+  // Entities, one batch per type
+  private entityBatches: Record<Entity['type'], Batch>;
+  // Badges above heads, one batch per symbol
+  private badges: Record<'skull' | 'starving' | 'hero' | 'alpha' | 'noAmmo', Batch>;
 
   // Alert ring visual effects (expanding green ring pulses)
   private alertRings: { mesh: THREE.Mesh; maxRadius: number; life: number; maxLife: number }[] = [];
@@ -308,14 +477,46 @@ export class Renderer3D {
     this.nightOverlay = new THREE.Mesh(overlayGeom, overlayMat);
     this.nightOverlay.position.y = 12;
     this.nightOverlay.rotation.x = -Math.PI / 2;
+    this.nightOverlay.renderOrder = ORDER_AIR;
     this.scene.add(this.nightOverlay);
 
-    // ─── Entity geometry cache (low-poly colored spheres) ───
-    this.civilianGeom = new THREE.SphereGeometry(0.2, 12, 8);
-    this.civilianHeadGeom = null as any;  // No separate head - just one sphere
-    this.zombieGeom = new THREE.SphereGeometry(0.22, 10, 8);
-    this.militaryGeom = new THREE.SphereGeometry(0.23, 10, 8);
-    this.occupantDotGeom = new THREE.PlaneGeometry(1.0, 1.0, 2, 2);
+    // ─── Entities (low-poly colored spheres) ───
+    const entityBatch = (geometry: THREE.BufferGeometry, roughness: number, metalness: number) => {
+      const batch = new Batch(this.scene, geometry, new THREE.MeshStandardMaterial({ roughness, metalness }));
+      batch.mesh.castShadow = true;
+      return batch;
+    };
+    this.entityBatches = {
+      civilian: entityBatch(new THREE.SphereGeometry(0.2, 12, 8).translate(0, 0.2, 0), 0.3, 0.1),
+      zombie: entityBatch(new THREE.SphereGeometry(0.22, 10, 8).translate(0, 0.22, 0), 0.3, 0.1),
+      military: entityBatch(new THREE.SphereGeometry(0.23, 10, 8).translate(0, 0.23, 0), 0.4, 0.2),
+    };
+
+    // ─── Badges above entities ───
+    const badgeBatch = (map: THREE.Texture) => {
+      const batch = new Batch(this.scene, new THREE.PlaneGeometry(1, 1),
+        new THREE.MeshBasicMaterial({ map, transparent: true, depthTest: false }));
+      batch.mesh.renderOrder = ORDER_LABEL;
+      return batch;
+    };
+    this.badges = {
+      skull: badgeBatch(badgeTexture('☠', '#aa00ff', '#ffffff', 28)),
+      starving: badgeBatch(badgeTexture('!', '#ff0000', '#ffffff', 24, 33)),
+      hero: badgeBatch(badgeTexture('★', '#ffd700', '#000000', 30)),
+      alpha: badgeBatch(badgeTexture('👑', '#cc0000', '#ffffff', 28)),
+      noAmmo: badgeBatch(badgeTexture('⚠', '#ffcc00', '#000000', 26)),
+    };
+
+    this.occupantDots = new Batch(this.scene, flat(new THREE.PlaneGeometry(1.0, 1.0)), new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.95,
+      depthWrite: false,
+    }));
+    this.bloodBatch = new Batch(this.scene, flat(new THREE.CircleGeometry(1, 16)), new THREE.MeshBasicMaterial({
+      transparent: true,
+      depthWrite: false,
+    }));
 
     // ─── Alert ring geometry ───
     this.ringGeom = new THREE.RingGeometry(0.02, 0.08, 24);
@@ -364,6 +565,7 @@ export class Renderer3D {
       sizeAttenuation: true,
     });
     this.particles = new THREE.Points(this.particleGeom, particleMat);
+    this.particles.renderOrder = ORDER_AIR;
     this.scene.add(this.particles);
 
 
@@ -382,78 +584,55 @@ export class Renderer3D {
   buildCity(state: SimulationState): void {
     this.clearMeshes();
 
-    const roadMat = new THREE.MeshStandardMaterial({ color: 0x2a2a3a, roughness: 0.85, metalness: 0.3 });
-    const roadEdgeMat = new THREE.MeshStandardMaterial({ color: 0x4a4a5a, roughness: 0.8, metalness: 0.1 });
-    for (const r of state.map.roads) {
-      const geom = new THREE.PlaneGeometry(r.w * 0.95, r.d * 0.95, 2, 2);
-      const mesh = new THREE.Mesh(geom, roadMat);
-      mesh.rotation.x = -Math.PI / 2;
-      mesh.position.set(r.x, 0.01, r.z);
-      mesh.receiveShadow = true;
-      this.scene.add(mesh);
-      this.roadMeshes.push(mesh);
-    }
+    const cityBatch = (geometry: THREE.BufferGeometry, material: BatchMaterial, shadows: { cast?: boolean; receive?: boolean } = {}) => {
+      const batch = new Batch(this.scene, geometry, material);
+      batch.mesh.castShadow = !!shadows.cast;
+      batch.mesh.receiveShadow = !!shadows.receive;
+      this.cityBatches.push(batch);
+      return batch;
+    };
+    const cityLines = (points: THREE.Vector3[], material: THREE.LineBasicMaterial) => {
+      const lines = new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(points), material);
+      this.scene.add(lines);
+      this.cityLines.push(lines);
+    };
 
-    // Road center markings — brighter and more visible
-    const dashMat = new THREE.LineBasicMaterial({ color: 0xffffee, transparent: true, opacity: 0.4 });
+    const roads = cityBatch(flat(new THREE.PlaneGeometry(1, 1)),
+      new THREE.MeshStandardMaterial({ color: 0x2a2a3a, roughness: 0.85, metalness: 0.3 }), { receive: true });
+    const dashes: THREE.Vector3[] = [];
+    const curbs: THREE.Vector3[] = [];
     for (const r of state.map.roads) {
-      if (r.w > 2.8 || r.d > 2.8) {
-        const isHorizontal = r.w > r.d;
-        const len = isHorizontal ? r.w : r.d;
-        const segments = Math.floor(len / 0.5);
-        for (let s = 0; s < segments; s += 2) {
-          const start = -len / 2 + s * 0.5;
-          const end = start + 0.3;
-          const pts: THREE.Vector3[] = [];
-          if (isHorizontal) {
-            pts.push(new THREE.Vector3(r.x + start, 0.03, r.z));
-            pts.push(new THREE.Vector3(r.x + end, 0.03, r.z));
-          } else {
-            pts.push(new THREE.Vector3(r.x, 0.03, r.z + start));
-            pts.push(new THREE.Vector3(r.x, 0.03, r.z + end));
-          }
-          const g = new THREE.BufferGeometry().setFromPoints(pts);
-          const line = new THREE.Line(g, dashMat);
-          this.scene.add(line);
-          this.roadMarkings.push(line);
-        }
+      roads.add(place(r.x, 0.01, r.z, r.w * 0.95, 1, r.d * 0.95));
+      if (r.w <= 2.8 && r.d <= 2.8) continue;
+
+      // Points along the road, `across` units from its center line
+      const isHorizontal = r.w > r.d;
+      const point = (along: number, across: number, y: number) => isHorizontal
+        ? new THREE.Vector3(r.x + along, y, r.z + across)
+        : new THREE.Vector3(r.x + across, y, r.z + along);
+      const len = isHorizontal ? r.w : r.d;
+
+      // Center markings
+      const segments = Math.floor(len / 0.5);
+      for (let s = 0; s < segments; s += 2) {
+        const start = -len / 2 + s * 0.5;
+        dashes.push(point(start, 0, 0.03), point(start + 0.3, 0, 0.03));
+      }
+      // Curbs — thin white lines along both road edges
+      for (const across of [-0.4, 0.4]) {
+        curbs.push(point(-len / 2, across, 0.025), point(len / 2, across, 0.025));
       }
     }
-
-    // Road curb lines — thin white lines along road edges
-    const curbMat = new THREE.LineBasicMaterial({ color: 0xdddddd, transparent: true, opacity: 0.15 });
-    for (const r of state.map.roads) {
-      if (r.w > 2.8 || r.d > 2.8) {
-        const isHorizontal = r.w > r.d;
-        const halfLen = (isHorizontal ? r.w : r.d) / 2;
-        const offset = 0.4;
-        if (isHorizontal) {
-          // Two lines along z-edges
-          const pts1 = [new THREE.Vector3(r.x - halfLen, 0.025, r.z - offset), new THREE.Vector3(r.x + halfLen, 0.025, r.z - offset)];
-          const pts2 = [new THREE.Vector3(r.x - halfLen, 0.025, r.z + offset), new THREE.Vector3(r.x + halfLen, 0.025, r.z + offset)];
-          const g1 = new THREE.BufferGeometry().setFromPoints(pts1);
-          const g2 = new THREE.BufferGeometry().setFromPoints(pts2);
-          const l1 = new THREE.Line(g1, curbMat); this.scene.add(l1); this.roadCurbLines.push(l1);
-          const l2 = new THREE.Line(g2, curbMat); this.scene.add(l2); this.roadCurbLines.push(l2);
-        } else {
-          const pts1 = [new THREE.Vector3(r.x - offset, 0.025, r.z - halfLen), new THREE.Vector3(r.x - offset, 0.025, r.z + halfLen)];
-          const pts2 = [new THREE.Vector3(r.x + offset, 0.025, r.z - halfLen), new THREE.Vector3(r.x + offset, 0.025, r.z + halfLen)];
-          const g1 = new THREE.BufferGeometry().setFromPoints(pts1);
-          const g2 = new THREE.BufferGeometry().setFromPoints(pts2);
-          const l1 = new THREE.Line(g1, curbMat); this.scene.add(l1); this.roadCurbLines.push(l1);
-          const l2 = new THREE.Line(g2, curbMat); this.scene.add(l2); this.roadCurbLines.push(l2);
-        }
-      }
-    }
+    cityLines(dashes, new THREE.LineBasicMaterial({ color: 0xffffee, transparent: true, opacity: 0.4 }));
+    cityLines(curbs, new THREE.LineBasicMaterial({ color: 0xdddddd, transparent: true, opacity: 0.15 }));
 
     // Crosswalk markings at intersections (where two major roads cross)
-    const crosswalkMat = new THREE.MeshBasicMaterial({
+    const crosswalks = cityBatch(flat(new THREE.PlaneGeometry(0.08, 0.35)), new THREE.MeshBasicMaterial({
       color: 0xffffff,
       transparent: true,
       opacity: 0.15,
-      side: THREE.DoubleSide,
       depthWrite: false,
-    });
+    }));
     // Find intersection points (roads crossing each other)
     for (let i = 0; i < state.map.roads.length; i++) {
       for (let j = i + 1; j < state.map.roads.length; j++) {
@@ -468,95 +647,76 @@ export class Renderer3D {
         const dz = Math.abs(a.z - b.z);
         if (dx < 1.5 && dz < 1.5) {
           // Add crosswalk stripes at this intersection
-          for (let s = 0; s < 5; s++) {
-            const stripe = new THREE.Mesh(
-              new THREE.PlaneGeometry(0.08, 0.35),
-              crosswalkMat
-            );
-            const offset = (s - 2) * 0.2;
-            if (aHoriz) {
-              stripe.position.set(a.x + offset, 0.04, a.z);
-              stripe.rotation.x = -Math.PI / 2;
-            } else {
-              stripe.position.set(b.x + offset, 0.04, b.z);
-              stripe.rotation.x = -Math.PI / 2;
-            }
-            this.scene.add(stripe);
-            this.crosswalkMeshes.push(stripe);
-          }
+          const at = aHoriz ? a : b;
+          for (let s = 0; s < 5; s++) crosswalks.add(place(at.x + (s - 2) * 0.2, 0.04, at.z));
         }
       }
     }
 
     // Parks
-    const parkMat = new THREE.MeshStandardMaterial({ color: 0x2d5a27, roughness: 1.0 });
+    const parks = cityBatch(flat(new THREE.CircleGeometry(1, 12)),
+      new THREE.MeshStandardMaterial({ color: 0x2d5a27, roughness: 1.0 }), { receive: true });
+    const trunks = cityBatch(new THREE.CylinderGeometry(0.06, 0.12, 1, 6),
+      new THREE.MeshStandardMaterial({ color: 0x4a3520, roughness: 1 }), { cast: true });
+    const crowns = cityBatch(new THREE.ConeGeometry(1, 1, 8),
+      new THREE.MeshStandardMaterial({ color: 0x2d6a2e, roughness: 0.8 }), { cast: true });
+    const bushes = cityBatch(new THREE.SphereGeometry(1, 6, 5),
+      new THREE.MeshStandardMaterial({ color: 0x3a8a3b, roughness: 1.0 }), { cast: true });
     for (const p of state.map.parks) {
-      const geom = new THREE.CircleGeometry(p.r * 0.8, 12);
-      const mesh = new THREE.Mesh(geom, parkMat);
-      mesh.rotation.x = -Math.PI / 2;
-      mesh.position.set(p.x, 0.02, p.z);
-      mesh.receiveShadow = true;
-      this.scene.add(mesh);
-      this.parkMeshes.push(mesh);
+      parks.add(place(p.x, 0.02, p.z, p.r * 0.8, 1, p.r * 0.8));
       for (let i = 0; i < 3; i++) {
         const tx = p.x + (Math.random() - 0.5) * p.r * 1.5;
         const tz = p.z + (Math.random() - 0.5) * p.r * 1.5;
-        const trunk = new THREE.Mesh(
-          new THREE.CylinderGeometry(0.06, 0.12, 0.5 + Math.random() * 0.4, 6),
-          new THREE.MeshStandardMaterial({ color: 0x4a3520, roughness: 1 })
-        );
-        trunk.position.set(tx, 0.25, tz);
-        trunk.castShadow = true;
-        this.scene.add(trunk);
-        this.treeMeshes.push(trunk);
+        trunks.add(place(tx, 0.25, tz, 1, 0.5 + Math.random() * 0.4, 1));
 
-        // Fuller tree crown with ConeGeometry (12 segments)
         const crownH = 0.4 + Math.random() * 0.3;
         const crownR = 0.2 + Math.random() * 0.15;
-        const crown = new THREE.Mesh(
-          new THREE.ConeGeometry(crownR, crownH, 8),
-          new THREE.MeshStandardMaterial({ color: 0x2d6a2e, roughness: 0.8 })
-        );
-        crown.position.set(tx, 0.55 + Math.random() * 0.3, tz);
-        crown.castShadow = true;
-        this.scene.add(crown);
-        this.treeMeshes.push(crown);
+        crowns.add(place(tx, 0.55 + Math.random() * 0.3, tz, crownR, crownH, crownR));
       }
       // Small green bush dots scattered in park
-      const bushMat = new THREE.MeshStandardMaterial({ color: 0x3a8a3b, roughness: 1.0 });
       for (let bi = 0; bi < 8; bi++) {
         const bx = p.x + (Math.random() - 0.5) * p.r * 1.3;
         const bz = p.z + (Math.random() - 0.5) * p.r * 1.3;
         const bushR = 0.06 + Math.random() * 0.08;
-        const bush = new THREE.Mesh(
-          new THREE.SphereGeometry(bushR, 6, 5),
-          bushMat
-        );
-        bush.position.set(bx, 0.06, bz);
-        bush.castShadow = true;
-        this.scene.add(bush);
-        this.bushMeshes.push(bush);
+        bushes.add(place(bx, 0.06, bz, bushR, bushR, bushR));
       }
     }
 
     // Buildings
-    for (const b of state.buildings) {
-      // Destroyed building: render as low grey rubble pile
-      if (b.destroyed) {
-        const rubbleMat = new THREE.MeshStandardMaterial({
-          color: 0x555555,
-          roughness: 1.0,
-          metalness: 0.0,
-        });
-        const rubble = new THREE.Mesh(new THREE.BoxGeometry(b.w * 0.8, 0.3, b.d * 0.8), rubbleMat);
-        rubble.position.set(b.x, 0.15, b.z);
-        rubble.castShadow = true;
-        rubble.receiveShadow = true;
-        this.scene.add(rubble);
-        this.buildingMeshes.push(rubble);
-        continue;
-      }
+    const bodies = this.buildingBodies = cityBatch(new THREE.BoxGeometry(1, 1, 1),
+      new THREE.MeshStandardMaterial(), { cast: true, receive: true });
+    const roofs = this.buildingRoofs = cityBatch(flat(new THREE.PlaneGeometry(1, 1)),
+      new THREE.MeshStandardMaterial({ roughness: 0.8, metalness: 0.1 }));
+    // Ground-contact shadow at building base for ambient occlusion
+    const contactShadows = cityBatch(flat(new THREE.PlaneGeometry(1, 1)), new THREE.MeshBasicMaterial({
+      color: 0x000000,
+      transparent: true,
+      opacity: 0.12,
+      depthWrite: false,
+    }));
 
+    // Windows with glow — casement pairs with sill, warm night glow.
+    // Each instance is one whole window: dark sill and frame behind, two panes in front.
+    const winW = 0.14;
+    const winH = 0.2;
+    const gap = 0.02;
+    const frames = this.windowFrames = cityBatch(mergeGeometries([
+      tintedQuad(winW * 2 + gap + 0.08, 0.03, -winH / 2 - 0.02, 0x4a4a5a, 0.3),
+      tintedQuad(winW * 2 + gap + 0.04, winH + 0.04, 0, 0x3a3a4a, 0.4),
+    ]), new THREE.MeshBasicMaterial({ transparent: true, vertexColors: true }));
+    frames.mesh.renderOrder = ORDER_WINDOW_FRAME;
+    const panes = this.windowPanes = cityBatch(mergeGeometries([-1, 1].map(side =>
+      new THREE.PlaneGeometry(winW, winH).translate(side * (winW + gap) / 2, 0, 0.001)
+    )), new THREE.MeshStandardMaterial({
+      color: 0x88aaff,
+      emissive: WINDOW_GLOW,
+      emissiveIntensity: 0.1,
+      transparent: true,
+      opacity: 0.25,
+    }));
+    panes.mesh.renderOrder = ORDER_WINDOW_PANE;
+
+    for (const b of state.buildings) {
       const col = new THREE.Color(b.color);
       // Subtle color variation per building of same type (±10%)
       const variation = 0.9 + Math.random() * 0.2;
@@ -564,21 +724,14 @@ export class Renderer3D {
       col.g = Math.min(1, col.g * variation);
       col.b = Math.min(1, col.b * variation);
       const roughnessVar = 0.5 + Math.random() * 0.5;
-      const mat = new THREE.MeshStandardMaterial({
+      const isPolice = b.type === 'police';
+      bodies.add(place(b.x, b.h / 2, b.z, b.w, b.h, b.d), {
         color: col,
         roughness: roughnessVar,
-        metalness: b.type === 'police' ? 0.4 : 0.1,
-        emissive: b.type === 'police' ? new THREE.Color(0x224466) : new THREE.Color(0x000000),
-        emissiveIntensity: b.type === 'police' ? 0.15 : 0,
+        metalness: isPolice ? 0.4 : 0.1,
+        emissive: 0x224466,
+        emissiveIntensity: isPolice ? 0.15 : 0,
       });
-      const geom = new THREE.BoxGeometry(b.w, b.h, b.d, 2, 2, 2);
-      const mesh = new THREE.Mesh(geom, mat);
-      mesh.position.set(b.x, b.h / 2, b.z);
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
-      mesh.userData.buildingId = b.id;
-      this.scene.add(mesh);
-      this.buildingMeshes.push(mesh);
 
       // Colored roof by building type (instead of icons)
       const roofColors: Record<string, number> = {
@@ -590,171 +743,55 @@ export class Renderer3D {
 
       };
       const defaultColor = 0x888888;
-      const roofCol = new THREE.Color(roofColors[b.type] || defaultColor);
-      const roofMat2 = new THREE.MeshStandardMaterial({
+      const roofCol = roofColors[b.type] || defaultColor;
+      roofs.add(place(b.x, b.h + 0.05, b.z, b.w * 0.95, 1, b.d * 0.95), {
         color: roofCol,
-        roughness: 0.8,
-        metalness: 0.1,
         emissive: roofCol,
         emissiveIntensity: 0.05,
       });
-      const roof = new THREE.Mesh(new THREE.PlaneGeometry(b.w * 0.95, b.d * 0.95, 2, 2), roofMat2);
-      roof.rotation.x = -Math.PI / 2;
-      roof.position.set(b.x, b.h + 0.05, b.z);
-      this.scene.add(roof);
-      this.buildingMeshes.push(roof);
 
-
-
-
-
-      // Ground-contact shadow/glow at building base for ambient occlusion
-      const contactMat = new THREE.MeshBasicMaterial({
-        color: 0x000000,
-        transparent: true,
-        opacity: 0.12,
-        depthWrite: false,
-      });
-      const contactShadow = new THREE.Mesh(
-        new THREE.PlaneGeometry(b.w * 1.05, b.d * 1.05),
-        contactMat
-      );
-      contactShadow.rotation.x = -Math.PI / 2;
-      contactShadow.position.set(b.x, 0.01, b.z);
-      this.scene.add(contactShadow);
-      this.buildingMeshes.push(contactShadow);
+      contactShadows.add(place(b.x, 0.01, b.z, b.w * 1.05, 1, b.d * 1.05));
 
       // Police station light bar — enhanced with brighter glow
-      if (b.type === 'police') {
-        const lightMat = new THREE.MeshStandardMaterial({
-          color: 0x0044ff,
-          emissive: 0x0044ff,
-          emissiveIntensity: 1.0,
-        });
-        const lightBar = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.08, 0.15), lightMat);
-        lightBar.position.set(b.x, b.h + 0.08, b.z);
-        this.scene.add(lightBar);
-        this.specialBuildingLights.push(lightBar);
-
-        const lightMat2 = new THREE.MeshStandardMaterial({
-          color: 0xff0000,
-          emissive: 0xff0000,
-          emissiveIntensity: 1.0,
-        });
-        const lightBar2 = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.08, 0.5), lightMat2);
-        lightBar2.position.set(b.x, b.h + 0.08, b.z);
-        this.scene.add(lightBar2);
-        this.specialBuildingLights.push(lightBar2);
-
-
-      }
-
-
-      // Windows with glow — casement pairs with sill, warm night glow
-      const hasWindows = b.type !== 'warehouse';
-      if (hasWindows) {
-        const winCountX = Math.max(2, Math.floor(b.w / 0.6));
-        const winCountZ = Math.max(2, Math.floor(b.d / 0.6));
-        for (let wy = 0.4; wy < b.h - 0.2; wy += 0.6) {
-          // 4 sides: 0=front(+Z), 1=back(-Z), 2=left(-X), 3=right(+X)
-          const sides = [
-            { count: winCountX, getPos: (i: number) => ({ wx: b.x - b.w / 2 + (i + 0.5) * (b.w / winCountX), wz: b.z + b.d / 2 + 0.02, rotY: 0 }) },
-            { count: winCountX, getPos: (i: number) => ({ wx: b.x - b.w / 2 + (i + 0.5) * (b.w / winCountX), wz: b.z - b.d / 2 - 0.02, rotY: Math.PI }) },
-            { count: winCountZ, getPos: (i: number) => ({ wx: b.x - b.w / 2 - 0.02, wz: b.z - b.d / 2 + (i + 0.5) * (b.d / winCountZ), rotY: -Math.PI / 2 }) },
-            { count: winCountZ, getPos: (i: number) => ({ wx: b.x + b.w / 2 + 0.02, wz: b.z - b.d / 2 + (i + 0.5) * (b.d / winCountZ), rotY: Math.PI / 2 }) },
-          ];
-          for (const side of sides) {
-            for (let wi = 0; wi < side.count; wi++) {
-              const { wx, wz, rotY } = side.getPos(wi);
-              // Casement window: pair of smaller quads side by side
-              const winW = 0.14;
-              const winH = 0.2;
-              const gap = 0.02;
-              // Warm night glow color (yellow-orange instead of blue-white)
-              const warmColor = new THREE.Color(0xffcc66);
-              const winMat = new THREE.MeshStandardMaterial({
-                color: 0x88aaff,
-                emissive: warmColor,
-                emissiveIntensity: 0.1,
-                transparent: true,
-                opacity: 0.25,
-              });
-              // Left casement
-              const winL = new THREE.Mesh(new THREE.PlaneGeometry(winW, winH), winMat);
-              // Right casement
-              const winR = new THREE.Mesh(new THREE.PlaneGeometry(winW, winH), winMat);
-              // Window frame (dark border around the pair)
-              const frameMat = new THREE.MeshBasicMaterial({
-                color: 0x3a3a4a,
-                transparent: true,
-                opacity: 0.4,
-              });
-              const frame = new THREE.Mesh(
-                new THREE.PlaneGeometry(winW * 2 + gap + 0.04, winH + 0.04),
-                frameMat
-              );
-              // Position: frame behind, casements on top
-              const offset = 0.001;
-              if (rotY === 0 || rotY === Math.PI) {
-                winL.position.set(wx - winW / 2 - gap / 2, wy, wz + offset);
-                winR.position.set(wx + winW / 2 + gap / 2, wy, wz + offset);
-                frame.position.set(wx, wy, wz);
-              } else {
-                winL.position.set(wx + offset, wy, wz - winW / 2 - gap / 2);
-                winR.position.set(wx + offset, wy, wz + winW / 2 + gap / 2);
-                frame.position.set(wx, wy, wz);
-              }
-              // Sill: thin horizontal bar at bottom
-              const sillMat = new THREE.MeshBasicMaterial({
-                color: 0x4a4a5a,
-                transparent: true,
-                opacity: 0.3,
-              });
-              const sill = new THREE.Mesh(
-                new THREE.PlaneGeometry(winW * 2 + gap + 0.08, 0.03),
-                sillMat
-              );
-              if (rotY === 0 || rotY === Math.PI) {
-                winL.rotation.y = rotY;
-                winR.rotation.y = rotY;
-                frame.rotation.y = rotY;
-                sill.position.set(wx, wy - winH / 2 - 0.02, wz);
-                sill.rotation.y = rotY;
-              } else {
-                winL.rotation.y = rotY;
-                winR.rotation.y = rotY;
-                frame.rotation.y = rotY;
-                sill.position.set(wx, wy - winH / 2 - 0.02, wz);
-                sill.rotation.y = rotY;
-              }
-              this.scene.add(frame);
-              this.scene.add(winL);
-              this.scene.add(winR);
-              this.scene.add(sill);
-              // Track extra window parts for cleanup
-              this.windowExtraParts.push(frame, winR, sill);
-              // Track all window meshes for glow (track left casement as representative)
-              this.windowGlows.push({
-                mesh: winL,
-                baseEmissive: 0.1 + Math.random() * 0.3,
-                x: b.x,
-                z: b.z,
-                buildingId: b.id,
-              });
-            }
-          }
+      if (isPolice) {
+        for (const [color, w, d] of [[0x0044ff, 0.5, 0.15], [0xff0000, 0.15, 0.5]]) {
+          const lightBar = new THREE.Mesh(new THREE.BoxGeometry(w, 0.08, d),
+            new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: 1.0 }));
+          lightBar.position.set(b.x, b.h + 0.08, b.z);
+          lightBar.userData.buildingId = b.id;
+          this.scene.add(lightBar);
+          this.specialBuildingLights.push(lightBar);
         }
       }
+
+      if (b.type !== 'warehouse') {
+        const winCountX = Math.max(2, Math.floor(b.w / 0.6));
+        const winCountZ = Math.max(2, Math.floor(b.d / 0.6));
+        const alongX = (i: number) => b.x - b.w / 2 + (i + 0.5) * (b.w / winCountX);
+        const alongZ = (i: number) => b.z - b.d / 2 + (i + 0.5) * (b.d / winCountZ);
+        const addWindow = (x: number, y: number, z: number, turn: number) => {
+          const index = frames.add(place(x, y, z, 1, 1, 1, turn));
+          panes.add(placeMatrix);
+          this.windows.push({ index, baseEmissive: 0.1 + Math.random() * 0.3, x: b.x, z: b.z, buildingId: b.id });
+        };
+        for (let wy = 0.4; wy < b.h - 0.2; wy += 0.6) {
+          for (let i = 0; i < winCountX; i++) addWindow(alongX(i), wy, b.z + b.d / 2 + 0.02, 0);             // front (+Z)
+          for (let i = 0; i < winCountX; i++) addWindow(alongX(i), wy, b.z - b.d / 2 - 0.02, Math.PI);       // back (-Z)
+          for (let i = 0; i < winCountZ; i++) addWindow(b.x - b.w / 2 - 0.02, wy, alongZ(i), -Math.PI / 2);  // left (-X)
+          for (let i = 0; i < winCountZ; i++) addWindow(b.x + b.w / 2 + 0.02, wy, alongZ(i), Math.PI / 2);   // right (+X)
+        }
+      }
+
+      if (b.destroyed) this.collapseBuilding(state, b.id);
     }
 
     // Debris dots scattered on ground near buildings
-    const debrisMat = new THREE.MeshBasicMaterial({
+    const debris = cityBatch(flat(new THREE.CircleGeometry(1, 6)), new THREE.MeshBasicMaterial({
       color: 0x3a3a3a,
       transparent: true,
       opacity: 0.3,
       depthWrite: false,
-      side: THREE.DoubleSide,
-    });
+    }));
     for (const b of state.buildings) {
       const debrisCount = 3 + Math.floor(Math.random() * 5);
       for (let di = 0; di < debrisCount; di++) {
@@ -763,24 +800,17 @@ export class Renderer3D {
         const dx = Math.cos(angle) * (b.w / 2 + dist);
         const dz = Math.sin(angle) * (b.d / 2 + dist);
         const r = 0.03 + Math.random() * 0.05;
-        const dot = new THREE.Mesh(new THREE.CircleGeometry(r, 6), debrisMat);
-        dot.rotation.x = -Math.PI / 2;
-        dot.position.set(b.x + dx, 0.03, b.z + dz);
-        this.scene.add(dot);
-        this.debrisDots.push(dot);
+        debris.add(place(b.x + dx, 0.03, b.z + dz, r, 1, r));
       }
     }
 
     // Border walls
-    const wallMat = new THREE.MeshStandardMaterial({ color: 0x2a2a3a, roughness: 0.9, metalness: 0.3 });
+    const walls = cityBatch(new THREE.BoxGeometry(1, 1, 1),
+      new THREE.MeshStandardMaterial({ color: 0x2a2a3a, roughness: 0.9, metalness: 0.3 }), { receive: true });
     const hw = state.map.width / 2;
     const hd = state.map.depth / 2;
     const addWall = (x: number, z: number, w: number, d: number, h: number) => {
-      const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), wallMat);
-      m.position.set(x, h / 2, z);
-      m.receiveShadow = true;
-      this.scene.add(m);
-      this.wallMeshes.push(m);
+      walls.add(place(x, h / 2, z, w, h, d));
     };
     addWall(0, -hd, state.map.width, 0.5, 0.8);
     addWall(0, hd, state.map.width, 0.5, 0.8);
@@ -788,85 +818,61 @@ export class Renderer3D {
     addWall(hw, 0, 0.5, state.map.depth, 0.8);
   }
 
+  /** Turn a building into a low grey rubble pile. */
+  private collapseBuilding(state: SimulationState, buildingId: number): void {
+    const i = state.buildings.findIndex(b => b.id === buildingId);
+    if (i < 0) return;
+    const b = state.buildings[i];
+    this.buildingBodies!.set(i, place(b.x, 0.15, b.z, b.w * 0.8, 0.3, b.d * 0.8), {
+      color: 0x555555,
+      roughness: 1.0,
+      metalness: 0.0,
+      emissiveIntensity: 0,
+    });
+    this.buildingRoofs!.hide(i);
+    for (const light of this.specialBuildingLights) {
+      if (light.userData.buildingId === buildingId) light.visible = false;
+    }
+    this.windows = this.windows.filter(w => {
+      if (w.buildingId !== buildingId) return true;
+      this.windowFrames!.hide(w.index);
+      this.windowPanes!.hide(w.index);
+      return false;
+    });
+  }
+
   private clearMeshes(): void {
-    const all = [...this.buildingMeshes, ...this.roadMeshes, ...this.parkMeshes, ...this.treeMeshes, ...this.wallMeshes, ...this.bloodDecals, ...this.specialBuildingLights, ...this.bushMeshes, ...this.debrisDots];
-    for (const m of all) {
-      this.scene.remove(m);
-      if (m.geometry) m.geometry.dispose();
-      if ((m.material as THREE.Material)) (m.material as THREE.Material).dispose();
-    }
-    this.buildingMeshes = [];
-    this.roadMeshes = [];
-    this.parkMeshes = [];
-    this.treeMeshes = [];
-    this.wallMeshes = [];
-    this.bloodDecals = [];
-    this.specialBuildingLights = [];
-    this.bushMeshes = [];
-    this.debrisDots = [];
+    for (const batch of this.cityBatches) batch.dispose();
+    this.cityBatches = [];
+    this.buildingBodies = this.buildingRoofs = this.windowFrames = this.windowPanes = null;
+    this.windows = [];
 
-    for (const wg of this.windowGlows) {
-      this.scene.remove(wg.mesh);
-      wg.mesh.geometry.dispose();
-      (wg.mesh.material as THREE.Material).dispose();
-    }
-    // Clean up extra window parts (frames, right casements, sills)
-    for (const ep of this.windowExtraParts) {
-      this.scene.remove(ep);
-      ep.geometry.dispose();
-      (ep.material as THREE.Material).dispose();
-    }
-    this.windowGlows = [];
-    this.windowExtraParts = [];
-
-    for (const m of this.roadMarkings) {
-      this.scene.remove(m);
-      m.geometry.dispose();
-    }
-    this.roadMarkings = [];
-
-    for (const m of this.roadCurbLines) {
-      this.scene.remove(m);
-      m.geometry.dispose();
-    }
-    this.roadCurbLines = [];
-
-    for (const m of this.crosswalkMeshes) {
+    for (const m of [...this.cityLines, ...this.specialBuildingLights]) {
       this.scene.remove(m);
       m.geometry.dispose();
       (m.material as THREE.Material).dispose();
     }
-    this.crosswalkMeshes = [];
+    this.cityLines = [];
+    this.specialBuildingLights = [];
 
     for (const t of this.tracers) {
       this.scene.remove(t);
       t.geometry.dispose();
+      (t.material as THREE.Material).dispose();
     }
     this.tracers = [];
 
-    // Clear building labels
-    for (const [bId, meshes] of this.buildingOccupantDots.entries()) {
-      for (const m of meshes) {
-        this.scene.remove(m);
-        m.geometry.dispose();
-        (m.material as THREE.Material).dispose();
-      }
-    }
-    this.buildingOccupantDots.clear();
+    // Clear occupant dots and labels
+    this.occupantDots.clear();
+    for (const label of this.occupantLabels.values()) this.removeLabel(label);
+    this.occupantLabels.clear();
+    for (const tex of this.occupantLabelTextures.values()) tex.dispose();
+    this.occupantLabelTextures.clear();
 
-    // Clear corpses
-    for (const g of this.corpseGroups) {
-      this.scene.remove(g);
-      g.traverse(child => {
-        if (child instanceof THREE.Mesh) {
-          child.geometry.dispose();
-          (child.material as THREE.Material).dispose();
-        }
-      });
-    }
-    this.corpseGroups = [];
-    this.corpseTimers = [];
-    this.previousAliveZombieIds.clear();
+    // Clear blood and corpses
+    this.bloodBatch.clear();
+    this.bloodDecals = [];
+    this.corpses = [];
   }
 
   update(state: SimulationState, dt: number): void {
@@ -945,8 +951,7 @@ export class Renderer3D {
       }
     }
 
-    for (const wg of this.windowGlows) {
-      const mat = wg.mesh.material as THREE.MeshStandardMaterial;
+    for (const wg of this.windows) {
       const nightBrightness = (1 - dayFactor);
       // Occupancy bonus: buildings with occupants have brighter windows
       const occupantCount = buildingOccupants.get(wg.buildingId) || 0;
@@ -954,8 +959,8 @@ export class Renderer3D {
       // Flicker with more chaos when occupied
       const flicker = Math.sin(state.totalTime * 3 + wg.x * 0.1 + wg.z * 0.1) * 0.1 +
         (occupantCount > 0 ? Math.sin(state.totalTime * 6 + wg.buildingId) * 0.15 : 0);
-      mat.emissiveIntensity = wg.baseEmissive * (0.2 + nightBrightness * 0.8 + occBonus) + Math.max(0, flicker);
-      mat.opacity = 0.2 + nightBrightness * 0.5 + occBonus * 0.3;
+      const intensity = wg.baseEmissive * (0.2 + nightBrightness * 0.8 + occBonus) + Math.max(0, flicker);
+      this.windowPanes!.setGlow(wg.index, WINDOW_GLOW, intensity, 0.2 + nightBrightness * 0.5 + occBonus * 0.3);
     }
 
     // ─── Building occupant count labels (roof counters) ───
@@ -969,48 +974,10 @@ export class Renderer3D {
     }
 
     // ─── Update entities ───
-    this.updateEntityMeshes(state, dayFactor, state.totalTime);
+    this.updateEntities(state, state.totalTime);
 
     // ─── Update particles ───
     this.updateParticles(dt);
-
-    // ─── Blood decal cleanup ───
-    if (this.bloodDecals.length > 100) {
-      const old = this.bloodDecals.shift();
-      if (old) {
-        this.scene.remove(old);
-        old.geometry.dispose();
-        (old.material as THREE.Material).dispose();
-      }
-    }
-
-    // ─── Update corpse timers, fade opacity, remove expired ───
-    for (let i = this.corpseGroups.length - 1; i >= 0; i--) {
-      this.corpseTimers[i] -= dt;
-      const lifeFrac = Math.max(0, this.corpseTimers[i] / 20);
-      if (lifeFrac <= 0) {
-        const group = this.corpseGroups[i];
-        this.scene.remove(group);
-        group.traverse(child => {
-          if (child instanceof THREE.Mesh) {
-            child.geometry.dispose();
-            (child.material as THREE.Material).dispose();
-          }
-        });
-        this.corpseGroups.splice(i, 1);
-        this.corpseTimers.splice(i, 1);
-      } else {
-        // Fade opacity — stay opaque for first 70%, then fade
-        const mesh = this.corpseGroups[i];
-        const fadeStart = 0.3;
-        const opacity = lifeFrac > fadeStart ? 1 : lifeFrac / fadeStart;
-        const baseOp = (mesh.userData.baseOpacity as number) || 1;
-        (mesh.material as THREE.MeshBasicMaterial).opacity = Math.max(0, opacity * baseOp);
-        // Scale down as it decays
-        const decayScale = 0.7 + lifeFrac * 0.3;
-        mesh.scale.set(decayScale, decayScale, decayScale);
-      }
-    }
 
     // ─── Handle shot events (only NEW events since last frame) ───
     const events = state.events;
@@ -1072,58 +1039,9 @@ export class Renderer3D {
         }
       } else if (ev.text.startsWith('BUILDING_DESTROYED:')) {
         const bId = parseInt(ev.text.slice(18), 10);
-        // Find and replace the building mesh with rubble
         const b = state.buildings.find(bd => bd.id === bId);
         if (b) {
-          // Find and remove meshes for this building (they're stored in this.buildingMeshes)
-          const toRemove: THREE.Mesh[] = [];
-          const toKeep: THREE.Mesh[] = [];
-          for (const m of this.buildingMeshes) {
-            if (m.userData.buildingId === bId) {
-              toRemove.push(m);
-            } else {
-              toKeep.push(m);
-            }
-          }
-          for (const m of toRemove) {
-            this.scene.remove(m);
-            m.geometry.dispose();
-            (m.material as THREE.Material).dispose();
-          }
-          this.buildingMeshes = toKeep;
-          // Add rubble
-          const rubbleMat = new THREE.MeshStandardMaterial({
-            color: 0x555555,
-            roughness: 1.0,
-            metalness: 0.0,
-          });
-          const rubble = new THREE.Mesh(new THREE.BoxGeometry(b.w * 0.8, 0.3, b.d * 0.8), rubbleMat);
-          rubble.position.set(b.x, 0.15, b.z);
-          rubble.castShadow = true;
-          rubble.receiveShadow = true;
-          this.scene.add(rubble);
-          this.buildingMeshes.push(rubble);
-          // Clean up occupant dots for this building
-          const occDots = this.buildingOccupantDots.get(bId);
-          if (occDots) {
-            for (const m of occDots) {
-              this.scene.remove(m);
-              m.geometry.dispose();
-              (m.material as THREE.Material).dispose();
-            }
-            this.buildingOccupantDots.delete(bId);
-          }
-          // Also remove related window glows and extra parts for this building
-          const wgToRemove: typeof this.windowGlows = [];
-          for (const wg of this.windowGlows) {
-            if (wg.buildingId === bId) {
-              this.scene.remove(wg.mesh);
-              wg.mesh.geometry.dispose();
-              (wg.mesh.material as THREE.Material).dispose();
-              wgToRemove.push(wg);
-            }
-          }
-          this.windowGlows = this.windowGlows.filter(wg => wg.buildingId !== bId);
+          this.collapseBuilding(state, bId);
           // Debris cleanup at position
           this.spawnParticleBurst(b.x, b.z, 0x888888, 15);
           this.spawnParticleBurst(b.x, b.z, 0x555555, 10);
@@ -1160,75 +1078,61 @@ export class Renderer3D {
     // ─── Update tracers ───
     this.updateTracers(dt);
 
+    // ─── Update blood and corpses ───
+    this.updateBlood(dt);
+
     // ─── Controls ───
     this.controls.update();
+
+    // ─── Badges face the camera, so they follow the controls ───
+    this.updateBadges(state, state.totalTime);
 
     // ─── Render via composer ───
     this.composer.render();
   }
 
   private updateOccupantDots(buildingOccupants: Map<number, number>, state: SimulationState): void {
-    // Remove dots for buildings no longer occupied
-    for (const [bId, meshes] of this.buildingOccupantDots.entries()) {
-      if (!buildingOccupants.has(bId)) {
-        for (const m of meshes) {
-          this.scene.remove(m);
-          m.geometry.dispose();
-          (m.material as THREE.Material).dispose();
+    this.occupantDots.clear();
+    for (const b of state.buildings) {
+      const count = buildingOccupants.get(b.id) || 0;
+      let label = this.occupantLabels.get(b.id);
+      if (count === 0) {
+        if (label) {
+          this.removeLabel(label);
+          this.occupantLabels.delete(b.id);
         }
-        this.buildingOccupantDots.delete(bId);
+        continue;
       }
-    }
 
-    // Use cached occupantDotGeom instead of creating a new geometry each frame
-
-    for (const [bId, count] of buildingOccupants.entries()) {
-      if (count <= 0) continue;
-      const b = state.buildings.find(b => b.id === bId);
-      if (!b) continue;
-
-      const dotCount = Math.min(count, 9);
-      const cols = 3;  // Fixed 3x3 grid
-      const rows = 3;
+      // Up to 9 dots in a 3x3 grid
       const spacing = 0.5;
-
-      // Remove old dots for this building
-      const oldDots = this.buildingOccupantDots.get(bId);
-      if (oldDots) {
-        for (const m of oldDots) {
-          this.scene.remove(m);
-          m.geometry.dispose();
-          (m.material as THREE.Material).dispose();
-        }
+      for (let i = 0; i < Math.min(count, 9); i++) {
+        const col = i % 3;
+        const row = Math.floor(i / 3);
+        this.occupantDots.add(place(b.x + (col - 1) * spacing, b.h + 0.1, b.z + (row - 1) * spacing));
       }
 
-      // Create fresh dots every time — bigger, brighter, more visible
-      const dots: THREE.Mesh[] = [];
-      const startX = -((cols - 1) * spacing) / 2;
-      const startZ = -((rows - 1) * spacing) / 2;
-
-      for (let i = 0; i < dotCount; i++) {
-        const col = i % cols;
-        const row = Math.floor(i / cols);
-        const mat = new THREE.MeshBasicMaterial({
-          color: 0xffffff,
-          transparent: true,
-          opacity: 0.95,
-          depthWrite: false,
-          side: THREE.DoubleSide,
-        });
-        const dot = new THREE.Mesh(this.occupantDotGeom.clone(), mat);
-        dot.position.set(b.x + startX + col * spacing, b.h + 0.1, b.z + startZ + row * spacing);
-        dot.rotation.x = -Math.PI / 2;
-        this.scene.add(dot);
-        dots.push(dot);
+      // Count label above the building
+      if (!label) {
+        label = new THREE.Sprite(new THREE.SpriteMaterial({ transparent: true, depthTest: false }));
+        label.scale.set(1.5, 0.75, 1);
+        label.renderOrder = ORDER_LABEL;
+        this.scene.add(label);
+        this.occupantLabels.set(b.id, label);
       }
+      label.position.set(b.x, b.h + 1.5, b.z);
+      label.material.map = this.occupantLabelTexture(count);
+    }
+  }
 
-      // Add a count label sprite above the building
-      const countCanvas = document.createElement('canvas');
-      countCanvas.width = 128;
-      countCanvas.height = 64;
-      const ctx = countCanvas.getContext('2d')!;
+  /** Labels showing the same number share a texture. */
+  private occupantLabelTexture(count: number): THREE.CanvasTexture {
+    let tex = this.occupantLabelTextures.get(count);
+    if (!tex) {
+      const canvas = document.createElement('canvas');
+      canvas.width = 128;
+      canvas.height = 64;
+      const ctx = canvas.getContext('2d')!;
       ctx.fillStyle = 'rgba(0,0,0,0.5)';
       ctx.fillRect(0, 0, 128, 64);
       ctx.fillStyle = '#ffffff';
@@ -1236,406 +1140,137 @@ export class Renderer3D {
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(`${count}`, 64, 34);
-      const tex = new THREE.CanvasTexture(countCanvas);
-      const labelMat = new THREE.SpriteMaterial({
-        map: tex,
-        transparent: true,
-        depthTest: false,
-        sizeAttenuation: true,
-      });
-      const label = new THREE.Sprite(labelMat);
-      label.position.set(b.x, b.h + 1.5, b.z);
-      label.scale.set(1.5, 0.75, 1);
-      label.userData.isOccupantLabel = true;
-      this.scene.add(label);
-      dots.push(label as unknown as THREE.Mesh);
+      tex = new THREE.CanvasTexture(canvas);
+      this.occupantLabelTextures.set(count, tex);
+    }
+    return tex;
+  }
 
-      this.buildingOccupantDots.set(bId, dots);
+  private removeLabel(label: THREE.Sprite): void {
+    this.scene.remove(label);
+    label.material.dispose();
+  }
+
+  private updateEntities(state: SimulationState, time: number): void {
+    const previous = this.shownEntities;
+    this.shownEntities = new Map();
+    for (const batch of Object.values(this.entityBatches)) batch.clear();
+
+    for (const e of state.entities) {
+      if (e.state === 'dead') continue;
+      let { x, z } = e;
+      let size = 1;
+      const look: Look = { color: e.color };
+
+      if (e.type === 'zombie') {
+        // ─── Zombie pulsing green glow ───
+        look.emissive = 0x44ff44;
+        look.emissiveIntensity = 0.5 + Math.sin(time * 2.5 + e.id * 0.7) * 0.4;
+        size = zombieSize(e, time);
+      } else if (e.type === 'military') {
+        // Red emissive for military
+        look.emissive = 0xff3333;
+        look.emissiveIntensity = 0.2;
+        // Aiming: bright yellow pulse
+        if (e.isAiming) {
+          look.emissive = 0xffaa00;
+          look.emissiveIntensity = 0.5 + Math.sin(time * 8 + e.id * 2) * 0.4;
+        }
+      } else {
+        // ─── Starving civilian shake/vibration ───
+        if (e.state === 'starving') {
+          const shakeIntensity = 0.03;
+          x += Math.sin(time * 15 + e.id * 7) * shakeIntensity;
+          z += Math.cos(time * 13 + e.id * 11) * shakeIntensity;
+        }
+        look.emissive = 0x4499ff;
+        look.emissiveIntensity = 0.15;
+        if (e.turnTimer > 0) {
+          // ─── Turning: colour goes blue → green, with green mist particles ───
+          const colorFrac = Math.max(0, Math.min(1, e.turnTimer / 10.0));
+          look.color = new THREE.Color(0x4499ff).lerp(new THREE.Color(0x33ff33), 1 - colorFrac);
+          this.emitInfectionParticle(e.x, e.z, colorFrac);
+
+          // Pulse speeds up as conversion nears: 3 Hz at start, 15 Hz near end
+          const timerFrac = Math.max(0, Math.min(1, e.turnTimer / 4.0));
+          const pulseFreq = 3 + (1 - timerFrac) * 12;
+          const glowIntensity = 0.2 + (1 - timerFrac) * 1.5;
+          look.emissive = 0x33ff33;
+          look.emissiveIntensity = Math.max(0.1, glowIntensity * (0.6 + Math.sin(time * pulseFreq + e.id * 2) * 0.4));
+        }
+        // ─── Civilian sleeping: dimmer ───
+        if (e.isAsleep) look.emissiveIntensity = 0.02;
+      }
+
+      this.entityBatches[e.type].add(place(x, 0, z, size, size, size), look);
+      this.shownEntities.set(e.id, { type: e.type, x, z });
+    }
+
+    // Leave a corpse where a zombie was last seen
+    for (const [id, last] of previous) {
+      if (last.type === 'zombie' && !this.shownEntities.has(id)) this.createCorpse(last.x, last.z);
     }
   }
 
-  private updateEntityMeshes(state: SimulationState, dayFactor: number, time: number): void {
-    const currentIds = new Set<number>();
-    const toRender = state.entities.filter(e => e.state !== 'dead');
+  /** Symbols above entities: hero, alpha, starving, turning, out of ammo. */
+  private updateBadges(state: SimulationState, time: number): void {
+    for (const batch of Object.values(this.badges)) batch.clear();
+    const show = (kind: keyof Renderer3D['badges'], e: Entity, height: number, size: number, opacity: number, color: THREE.ColorRepresentation = 0xffffff) => {
+      const { x, z } = this.shownEntities.get(e.id)!;
+      placeMatrix.compose(placePos.set(x, height, z), this.camera.quaternion, placeScale.set(size, size, 1));
+      this.badges[kind].add(placeMatrix, { color, opacity });
+    };
 
-    for (const e of toRender) {
-      currentIds.add(e.id);
-      let group = this.entityMeshes.get(e.id);
-      if (!group || group.userData.entityType !== e.type) {
-        // Remove old mesh if type changed (e.g., civilian turned zombie)
-        if (group) {
-          this.scene.remove(group);
-          group.traverse(child => {
-            if (child instanceof THREE.Mesh) {
-              child.geometry.dispose();
-              (child.material as THREE.Material).dispose();
-            }
-          });
-          this.entityMeshes.delete(e.id);
+    for (const e of state.entities) {
+      if (e.state === 'dead') continue;
+      if (e.type === 'civilian') {
+        // ☠ above turning civilians: flashes faster, grows and shifts red → purple as conversion nears
+        if (e.turnTimer > 0) {
+          const timerFrac = Math.max(0, Math.min(1, e.turnTimer / 4.0));
+          const flashSpeed = 4 + (1 - timerFrac) * 8;
+          const opacity = Math.max(0.1, 0.4 + Math.sin(time * flashSpeed + e.id * 1.3) * 0.5);
+          const color = new THREE.Color(0xff4444).lerp(new THREE.Color(0xaa00ff), 1 - timerFrac);
+          show('skull', e, 0.65, 0.45 * (0.8 + (1 - timerFrac) * 0.5), opacity, color);
         }
-        group = this.createEntityMesh(e);
-        this.scene.add(group);
-        this.entityMeshes.set(e.id, group);
-      }
-
-      group.position.set(e.x, 0, e.z);
-
-      // ─── Starving civilian shake/vibration ───
-      if (e.type === 'civilian' && e.state === 'starving') {
-        const shakeIntensity = 0.03;
-        const shakeX = Math.sin(time * 15 + e.id * 7) * shakeIntensity;
-        const shakeZ = Math.cos(time * 13 + e.id * 11) * shakeIntensity;
-        group.position.x += shakeX;
-        group.position.z += shakeZ;
-      }
-
-      const col = new THREE.Color(e.color);
-
-      // ─── Turn timer color interpolation (blue → green) + green mist particles ───
-      if (e.type === 'civilian' && e.turnTimer > 0) {
-        const timerFrac = Math.max(0, Math.min(1, e.turnTimer / 10.0));
-        const startColor = new THREE.Color(0x4499ff);
-        const endColor = new THREE.Color(0x33ff33);
-        col.lerpColors(startColor, endColor, 1 - timerFrac);
-        // Emit a small green mist particle each frame while turning
-        this.emitInfectionParticle(e.x, e.z, timerFrac);
-      }
-
-        // Update sphere colors and state indicators
-      group.children.forEach(child => {
-        if (child instanceof THREE.Mesh) {
-          const mat = child.material as THREE.MeshStandardMaterial;
-          mat.color.copy(col);
-
-          // ─── Civilian sleeping: dimmer ───
-          if (e.isAsleep && e.type === 'civilian') {
-            mat.emissiveIntensity = 0.02;
-            mat.opacity = 0.6;
-            mat.transparent = true;
-          } else {
-            mat.transparent = false;
-            mat.opacity = 1.0;
-
-            // ─── Zombie pulsing green glow ───
-            if (e.type === 'zombie') {
-              const glow = 0.5 + Math.sin(time * 2.5 + e.id * 0.7) * 0.4;
-              mat.emissive.setHex(0x44ff44);
-              mat.emissiveIntensity = glow;
-              group.scale.set(
-                1 + Math.sin(time * 1.5 + e.id) * 0.04,
-                1 + Math.sin(time * 1.5 + e.id) * 0.04,
-                1 + Math.sin(time * 1.5 + e.id) * 0.04
-              );
-              group.rotation.y += 0.3 * (1/60);
-            } else if (e.type === 'military') {
-              // Red emissive for military
-              mat.emissive.setHex(0xff3333);
-              mat.emissiveIntensity = 0.2;
-              // Aiming: bright yellow pulse
-              if (e.isAiming) {
-                const aimPulse = 0.5 + Math.sin(time * 8 + e.id * 2) * 0.4;
-                mat.emissiveIntensity = aimPulse;
-                mat.emissive.setHex(0xffaa00);
-              }
-            } else if (e.type === 'civilian') {
-              // ─── Turn timer: increasing pulse speed as conversion nears ───
-              if (e.turnTimer > 0) {
-                const timerFrac = Math.max(0, Math.min(1, e.turnTimer / 4.0));
-                // Pulse speeds up as timer decreases (inverse relationship)
-                const pulseFreq = 3 + (1 - timerFrac) * 12; // 3 Hz at start, 15 Hz near end
-                const glowIntensity = 0.2 + (1 - timerFrac) * 1.5;
-                const pulse = glowIntensity * (0.6 + Math.sin(time * pulseFreq + e.id * 2) * 0.4);
-                mat.emissive.setHex(0x33ff33);
-                mat.emissiveIntensity = Math.max(0.1, pulse);
-              } else {
-                mat.emissive.setHex(0x4499ff);
-                mat.emissiveIntensity = 0.15;
-              }
-            }
-          }
+        // Pulsing red "!" for starving civilians
+        if (e.state === 'starving') {
+          show('starving', e, 0.45, (0.8 + Math.sin(time * 6 + e.id * 3) * 0.15) * 0.35, 0.5 + Math.sin(time * 5 + e.id * 2) * 0.4);
         }
-
-        // ─── Sprite-based indicators ───
-        if (child instanceof THREE.Sprite) {
-          // Hero star — golden ★ for longest-surviving civilian
-          if (child.userData.isHeroStar) {
-            const isHero = e.type === 'civilian' && state.heroId === e.id;
-            child.visible = isHero;
-            if (isHero) {
-              const heroMat = child.material as THREE.SpriteMaterial;
-              heroMat.opacity = 0.8 + Math.sin(time * 3 + e.id) * 0.2;
-              const pulseScale = 0.5 + Math.sin(time * 4 + e.id * 2) * 0.05;
-              child.scale.set(pulseScale, pulseScale, 1);
-            }
-          } else if (child.userData.isAlphaCrown) {
-            const isAlpha = e.type === 'zombie' && state.alphaId === e.id;
-            child.visible = isAlpha;
-            if (isAlpha) {
-              const alphaMat = child.material as THREE.SpriteMaterial;
-              alphaMat.opacity = 0.7 + Math.sin(time * 2.5 + e.id) * 0.3;
-              const pulseScale = 0.5 + Math.sin(time * 3 + e.id * 1.5) * 0.05;
-              child.scale.set(pulseScale, pulseScale, 1);
-            }
-          } else if (child.userData.isStarvingBang) {
-            const isStarving = e.state === 'starving';
-            child.visible = isStarving;
-            if (isStarving) {
-              const bangMat = child.material as THREE.SpriteMaterial;
-              bangMat.opacity = 0.5 + Math.sin(time * 5 + e.id * 2) * 0.4;
-              const pulseScale = 0.8 + Math.sin(time * 6 + e.id * 3) * 0.15;
-              child.scale.set(pulseScale * 0.35, pulseScale * 0.35, 1);
-            }
-          } else if (child.userData.isTurningSkull) {
-            // ☠ Skull appears above turning civilians
-            const isTurning = e.type === 'civilian' && e.turnTimer > 0;
-            child.visible = isTurning;
-            if (isTurning) {
-              const timerFrac = Math.max(0, Math.min(1, e.turnTimer / 4.0));
-              const skullMat = child.material as THREE.SpriteMaterial;
-              // Flash faster as conversion nears
-              const flashSpeed = 4 + (1 - timerFrac) * 8;
-              const flashAlpha = 0.4 + Math.sin(time * flashSpeed + e.id * 1.3) * 0.5;
-              skullMat.opacity = Math.max(0.1, flashAlpha);
-              // Scale up as conversion nears (urgency)
-              const urgencyScale = 0.8 + (1 - timerFrac) * 0.5;
-              const scale = 0.45 * urgencyScale;
-              child.scale.set(scale, scale, 1);
-              // Color shift from red to purple as conversion nears
-              const c = new THREE.Color(0xff4444).lerp(new THREE.Color(0xaa00ff), 1 - timerFrac);
-              skullMat.color.copy(c);
-            }
-          } else if (child.userData.isNoAmmo) {
-            const isOut = e.ammoInMag <= 0 && e.ammo <= 0;
-            child.visible = isOut;
-            if (isOut) {
-              const warnMat = child.material as THREE.SpriteMaterial;
-              warnMat.opacity = 0.3 + Math.sin(time * 5 + e.id) * 0.25;
-              const warnPulse = 0.9 + Math.sin(time * 5 + e.id) * 0.1;
-              child.scale.set(warnPulse * 0.35, warnPulse * 0.35, 1);
-            }
-          }
+        // Golden ★ for longest-surviving civilian
+        if (state.heroId === e.id) {
+          show('hero', e, 0.8, 0.5 + Math.sin(time * 4 + e.id * 2) * 0.05, 0.8 + Math.sin(time * 3 + e.id) * 0.2);
         }
-      });
-    }
-
-    // Remove dead entity meshes — detect zombie deaths and create corpses
-    for (const [id, group] of this.entityMeshes.entries()) {
-      if (!currentIds.has(id)) {
-        const entityType = group.userData.entityType;
-        // Create a corpse if this was a zombie that died
-        if (entityType === 'zombie') {
-          this.createCorpse(group.position.x, group.position.z);
+      } else if (e.type === 'zombie') {
+        // 👑 for alpha zombie
+        if (state.alphaId === e.id) {
+          const scale = zombieSize(e, time);
+          show('alpha', e, 0.8 * scale, (0.5 + Math.sin(time * 3 + e.id * 1.5) * 0.05) * scale, 0.7 + Math.sin(time * 2.5 + e.id) * 0.3);
         }
-        this.scene.remove(group);
-        group.traverse(child => {
-          if (child instanceof THREE.Mesh) {
-            child.geometry.dispose();
-            (child.material as THREE.Material).dispose();
-          }
-        });
-        this.entityMeshes.delete(id);
+      } else if (e.ammoInMag <= 0 && e.ammo <= 0) {
+        // Yellow ⚠ for out-of-ammo military
+        show('noAmmo', e, 0.5, (0.9 + Math.sin(time * 5 + e.id) * 0.1) * 0.35, 0.3 + Math.sin(time * 5 + e.id) * 0.25);
       }
     }
   }
 
-  private createEntityMesh(e: Entity): THREE.Group {
-    const group = new THREE.Group();
-    group.userData.entityType = e.type;
-    group.userData.entityId = e.id;
-    const col = new THREE.Color(e.color);
-
-    if (e.type === 'civilian') {
-      // Simple blue sphere with slight emissive
-      const bodyMat = new THREE.MeshStandardMaterial({
-        color: col,
-        roughness: 0.3,
-        metalness: 0.1,
-        emissive: col,
-        emissiveIntensity: 0.15,
-      });
-      const body = new THREE.Mesh(this.civilianGeom, bodyMat);
-      body.position.y = 0.2;
-      body.castShadow = true;
-      body.userData.isBody = true;
-      group.add(body);
-
-      // ☠ Skull sprite for turning civilians (bitten, turnTimer > 0)
-      const skullCanvas = document.createElement('canvas');
-      skullCanvas.width = 64;
-      skullCanvas.height = 64;
-      const skullCtx = skullCanvas.getContext('2d')!;
-      skullCtx.fillStyle = '#aa00ff';
-      skullCtx.beginPath();
-      skullCtx.arc(32, 32, 28, 0, Math.PI * 2);
-      skullCtx.fill();
-      skullCtx.fillStyle = '#ffffff';
-      skullCtx.font = 'bold 28px sans-serif';
-      skullCtx.textAlign = 'center';
-      skullCtx.textBaseline = 'middle';
-      skullCtx.fillText('☠', 32, 34);
-      const skullTex = new THREE.CanvasTexture(skullCanvas);
-      const skullMat = new THREE.SpriteMaterial({
-        map: skullTex,
-        transparent: true,
-        depthTest: false,
-        sizeAttenuation: true,
-        opacity: 0,
-      });
-      const skullSprite = new THREE.Sprite(skullMat);
-      skullSprite.position.set(0, 0.65, 0);
-      skullSprite.scale.set(0.5, 0.5, 1);
-      skullSprite.userData.isTurningSkull = true;
-      group.add(skullSprite);
-
-      // Pulsing red "!" sprite for starving civilians
-      const bangCanvas = document.createElement('canvas');
-      bangCanvas.width = 64;
-      bangCanvas.height = 64;
-      const bangCtx = bangCanvas.getContext('2d')!;
-      bangCtx.fillStyle = '#ff0000';
-      bangCtx.beginPath();
-      bangCtx.arc(32, 32, 28, 0, Math.PI * 2);
-      bangCtx.fill();
-      bangCtx.fillStyle = '#ffffff';
-      bangCtx.font = 'bold 24px sans-serif';
-      bangCtx.textAlign = 'center';
-      bangCtx.textBaseline = 'middle';
-      bangCtx.fillText('!', 32, 33);
-      const bangTex = new THREE.CanvasTexture(bangCanvas);
-      const bangMat = new THREE.SpriteMaterial({
-        map: bangTex,
-        transparent: true,
-        depthTest: false,
-        sizeAttenuation: true,
-        opacity: 0,
-      });
-      const bangSprite = new THREE.Sprite(bangMat);
-      bangSprite.position.set(0, 0.45, 0);
-      bangSprite.scale.set(0.35, 0.35, 1);
-      bangSprite.userData.isStarvingBang = true;
-      bangSprite.userData.isStarving = true;
-      group.add(bangSprite);
-
-      // ⭐ Golden star sprite for hero civilian
-      const starCanvas = document.createElement('canvas');
-      starCanvas.width = 64;
-      starCanvas.height = 64;
-      const starCtx = starCanvas.getContext('2d')!;
-      starCtx.fillStyle = 'rgba(0,0,0,0)';
-      starCtx.fillRect(0, 0, 64, 64);
-      starCtx.fillStyle = '#ffd700';
-      starCtx.beginPath();
-      starCtx.arc(32, 32, 28, 0, Math.PI * 2);
-      starCtx.fill();
-      starCtx.fillStyle = '#000000';
-      starCtx.font = 'bold 30px sans-serif';
-      starCtx.textAlign = 'center';
-      starCtx.textBaseline = 'middle';
-      starCtx.fillText('★', 32, 34);
-      const starTex = new THREE.CanvasTexture(starCanvas);
-      const starMat = new THREE.SpriteMaterial({
-        map: starTex,
-        transparent: true,
-        depthTest: false,
-        sizeAttenuation: true,
-        opacity: 0,
-      });
-      const starSprite = new THREE.Sprite(starMat);
-      starSprite.position.set(0, 0.8, 0);
-      starSprite.scale.set(0.5, 0.5, 1);
-      starSprite.userData.isHeroStar = true;
-      group.add(starSprite);
-
-    } else if (e.type === 'zombie') {
-      // Green sphere with strong emissive for bloom
-      const bodyMat = new THREE.MeshStandardMaterial({
-        color: col,
-        roughness: 0.3,
-        metalness: 0.1,
-        emissive: new THREE.Color(0x44ff44),
-        emissiveIntensity: 1.0,
-      });
-      const body = new THREE.Mesh(this.zombieGeom, bodyMat);
-      body.position.y = 0.22;
-      body.castShadow = true;
-      body.userData.isBody = true;
-      group.add(body);
-
-      // 👑 Red crown sprite for alpha zombie
-      const crownCanvas = document.createElement('canvas');
-      crownCanvas.width = 64;
-      crownCanvas.height = 64;
-      const crownCtx = crownCanvas.getContext('2d')!;
-      crownCtx.fillStyle = 'rgba(0,0,0,0)';
-      crownCtx.fillRect(0, 0, 64, 64);
-      crownCtx.fillStyle = '#cc0000';
-      crownCtx.beginPath();
-      crownCtx.arc(32, 32, 28, 0, Math.PI * 2);
-      crownCtx.fill();
-      crownCtx.fillStyle = '#ffffff';
-      crownCtx.font = 'bold 28px sans-serif';
-      crownCtx.textAlign = 'center';
-      crownCtx.textBaseline = 'middle';
-      crownCtx.fillText('👑', 32, 34);
-      const crownTex = new THREE.CanvasTexture(crownCanvas);
-      const crownMat = new THREE.SpriteMaterial({
-        map: crownTex,
-        transparent: true,
-        depthTest: false,
-        sizeAttenuation: true,
-        opacity: 0,
-      });
-      const crownSprite = new THREE.Sprite(crownMat);
-      crownSprite.position.set(0, 0.8, 0);
-      crownSprite.scale.set(0.5, 0.5, 1);
-      crownSprite.userData.isAlphaCrown = true;
-      group.add(crownSprite);
-
-    } else if (e.type === 'military') {
-      // Red sphere with slight emissive
-      const bodyMat = new THREE.MeshStandardMaterial({
-        color: col,
-        roughness: 0.4,
-        metalness: 0.2,
-        emissive: col,
-        emissiveIntensity: 0.2,
-      });
-      const body = new THREE.Mesh(this.militaryGeom, bodyMat);
-      body.position.y = 0.23;
-      body.castShadow = true;
-      body.userData.isBody = true;
-      group.add(body);
-
-      // Yellow "⚠" sprite for out-of-ammo military
-      const warnCanvas = document.createElement('canvas');
-      warnCanvas.width = 64;
-      warnCanvas.height = 64;
-      const warnCtx = warnCanvas.getContext('2d')!;
-      warnCtx.fillStyle = '#ffcc00';
-      warnCtx.beginPath();
-      warnCtx.arc(32, 32, 28, 0, Math.PI * 2);
-      warnCtx.fill();
-      warnCtx.fillStyle = '#000000';
-      warnCtx.font = 'bold 26px sans-serif';
-      warnCtx.textAlign = 'center';
-      warnCtx.textBaseline = 'middle';
-      warnCtx.fillText('⚠', 32, 34);
-      const warnTex = new THREE.CanvasTexture(warnCanvas);
-      const warnMat = new THREE.SpriteMaterial({
-        map: warnTex,
-        transparent: true,
-        depthTest: false,
-        sizeAttenuation: true,
-        opacity: 0,
-      });
-      const warnSprite = new THREE.Sprite(warnMat);
-      warnSprite.position.set(0, 0.5, 0);
-      warnSprite.scale.set(0.35, 0.35, 1);
-      warnSprite.userData.isNoAmmo = true;
-      group.add(warnSprite);
+  /** The entity under the ray, if any. Counts its body and the space where its badge sits. */
+  pickEntity(raycaster: THREE.Raycaster): number | null {
+    const feet = new THREE.Vector3();
+    const head = new THREE.Vector3();
+    const hit = new THREE.Vector3();
+    let best: number | null = null;
+    let bestDist = Infinity;
+    for (const [id, { x, z }] of this.shownEntities) {
+      feet.set(x, 0.2, z);
+      head.set(x, 0.8, z);
+      if (raycaster.ray.distanceSqToSegment(feet, head, hit) > 0.23 * 0.23) continue;
+      const dist = hit.distanceTo(raycaster.ray.origin);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = id;
+      }
     }
-
-    return group;
+    return best;
   }
 
   private updateParticles(dt: number): void {
@@ -1676,6 +1311,7 @@ export class Renderer3D {
       if (mat.opacity <= 0) {
         this.scene.remove(tracer);
         tracer.geometry.dispose();
+        mat.dispose();
         this.tracers.splice(i, 1);
       }
     }
@@ -1759,6 +1395,7 @@ export class Renderer3D {
       line.userData.fadeRate = 0.667; // fade over 1.5 seconds
       line.computeLineDistances();
     }
+    line.renderOrder = ORDER_AIR;
     this.scene.add(line);
     this.tracers.push(line);
   }
@@ -1767,20 +1404,12 @@ export class Renderer3D {
     if (this.decalCount > 150) return;
     this.decalCount++;
 
-    const size = 0.1 + Math.random() * 0.2;
-    const geom = new THREE.CircleGeometry(size, 16);
-    const mat = new THREE.MeshBasicMaterial({
+    this.bloodDecals.push({
+      x, y: 0.05, z,
+      size: 0.1 + Math.random() * 0.2,
       color: new THREE.Color(0.5 + Math.random() * 0.3, 0.0, 0.0),
-      transparent: true,
       opacity: 0.4 + Math.random() * 0.3,
-      depthWrite: false,
-      side: THREE.DoubleSide,
     });
-    const mesh = new THREE.Mesh(geom, mat);
-    mesh.rotation.x = -Math.PI / 2;
-    mesh.position.set(x, 0.05, z);
-    this.scene.add(mesh);
-    this.bloodDecals.push(mesh);
   }
 
   /**
@@ -1790,25 +1419,25 @@ export class Renderer3D {
   private createCorpse(x: number, z: number): void {
     const size = 0.2 + Math.random() * 0.15;
     const opacity = 0.5 + Math.random() * 0.3;
-    const geom = new THREE.CircleGeometry(size, 16);
-    const mat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(0.4 + Math.random() * 0.15, 0.0, 0.0),
-      transparent: true,
-      opacity: opacity,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-    });
-    const mesh = new THREE.Mesh(geom, mat);
-    mesh.userData.baseOpacity = opacity;
-    mesh.rotation.x = -Math.PI / 2;
-    mesh.position.set(x, 0.03, z);
+    const color = new THREE.Color(0.4 + Math.random() * 0.15, 0.0, 0.0);
+    this.corpses.push({ x, y: 0.03, z, size, color, opacity, timeLeft: 18 + Math.random() * 4 }); // 18-22 seconds lifetime
+  }
 
-    // Slight random rotation
-    mesh.rotation.z = Math.random() * Math.PI * 2;
+  private updateBlood(dt: number): void {
+    if (this.bloodDecals.length > 100) this.bloodDecals.shift();
+    for (const c of this.corpses) c.timeLeft -= dt;
+    this.corpses = this.corpses.filter(c => c.timeLeft > 0);
 
-    this.scene.add(mesh);
-    this.corpseGroups.push(mesh);
-    this.corpseTimers.push(18 + Math.random() * 4); // 18-22 seconds lifetime
+    this.bloodBatch.clear();
+    for (const c of this.corpses) {
+      const lifeFrac = c.timeLeft / 20;
+      // Stay opaque for first 70%, then fade. Shrink a little as it decays.
+      const size = c.size * (0.7 + lifeFrac * 0.3);
+      this.bloodBatch.add(place(c.x, c.y, c.z, size, 1, size), { color: c.color, opacity: Math.min(1, lifeFrac / 0.3) * c.opacity });
+    }
+    for (const d of this.bloodDecals) {
+      this.bloodBatch.add(place(d.x, d.y, d.z, d.size, 1, d.size), { color: d.color, opacity: d.opacity });
+    }
   }
 
   private spawnAlertRing(x: number, z: number, radius: number): void {
@@ -2133,16 +1762,8 @@ export class Renderer3D {
   }
 
   reset(): void {
-    for (const group of this.entityMeshes.values()) {
-      this.scene.remove(group);
-      group.traverse(child => {
-        if (child instanceof THREE.Mesh) {
-          child.geometry.dispose();
-          (child.material as THREE.Material).dispose();
-        }
-      });
-    }
-    this.entityMeshes.clear();
+    for (const batch of [...Object.values(this.entityBatches), ...Object.values(this.badges)]) batch.clear();
+    this.shownEntities.clear();
     this.lastProcessedEvents = 0;
 
     this.clearMeshes();

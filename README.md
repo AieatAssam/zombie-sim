@@ -308,7 +308,9 @@ zombie-sim/
 ├── src/
 │   ├── simulation.ts   # AI, combat, food, infection, phases, radio
 │   ├── renderer.ts     # Three.js scene, bloom, blood, tracers, particles, day/night, alert rings, deploy effects
-│   ├── main.ts         # Game loop, HUD, chart, events, notifications, milestones
+│   ├── main.ts         # Game loop, HUD, chart, notifications, milestones
+│   ├── eventLog.ts     # Event log panel
+│   ├── speed.ts        # Fixed-timestep stepping, speed limits
 │   ├── world.ts        # Procedural city generator
 │   └── style.css       # All UI styles
 ├── index.html
@@ -318,9 +320,10 @@ zombie-sim/
 
 ## 🧪 Testing
 ```bash
-npm test                  # Unit tests (23 simulation tests)
+npm test                  # All tests (56, of which 24 simulation tests)
 npm run test:coverage     # With coverage report  
 ```
+The mobile and draw-call tests open the game in Chromium, so they need it running at `localhost:5173`. The draw-call test fails if a frame needs 300 or more WebGL draw calls.
 
 ## 📝 License
 MIT
