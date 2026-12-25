@@ -67,7 +67,7 @@ const LEVELS: Record<Level, { start: number; surge: number; income: number; bank
 };
 /** when a player runs the infection the levels turn round: calm means a weak defence, nightmare a strong one */
 const PLAGUE_LEVELS: typeof LEVELS = {
-  calm: { start: 12, surge: 0, income: 0.75, bank: 90, turn: 0.85, speed: 1.05 },
+  calm: { start: 8, surge: 0, income: 0.8, bank: 90, turn: 0.85, speed: 1.05 },
   hard: { start: 6, surge: 0, income: 1.05, bank: 130, turn: 1, speed: 1 },
   nightmare: { start: 5, surge: 0, income: 1.2, bank: 140, turn: 1.1, speed: 1 },
 };
@@ -533,6 +533,8 @@ export class Sim {
     if (this.over) return;
     // a player can only use their own side's tools
     if (!boss && PLAGUE.has((c.t === 'squad' ? c.type : c.t) as ToolId) !== (this.side === 'plague') && (c.t === 'squad' || c.t in COST)) return;
+    // the defence belongs to the commander unless the player is saving the city
+    if (!boss && this.side !== 'command' && (c.t === 'lockdown' || c.t === 'move' || c.t === 'removeEvac')) return;
     switch (c.t) {
       case 'lockdown': if (this.lockdown !== c.on) { this.lockdown = c.on; this.say(c.on ? 'Lockdown. Doors are being braced.' : 'Lockdown lifted. People are moving again.', 'info'); } return;
       case 'removeEvac': this.evacs = this.evacs.filter((e) => e.id !== c.id); return;

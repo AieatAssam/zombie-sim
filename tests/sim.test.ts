@@ -152,6 +152,14 @@ describe('simulation', () => {
     s.asCommander({ t: 'evac', x: cellX(spot), z: cellZ(spot) }); expect(s.evacs).toHaveLength(1); expect(s.supplies).toBeLessThan(75);
   });
 
+  it('does not let the outbreak player order the defence about', () => {
+    const s = new Sim({ seed: 21, side: 'plague' }), p = street(s);
+    s.supplies = 400; s.asCommander({ t: 'squad', type: 'rifle', ...p }); s.asCommander({ t: 'evac', ...p }); run(s, 4);
+    const q = s.squads[0], at = [q.x, q.z], zones = s.evacs.length; expect(zones).toBe(1);
+    s.send({ t: 'lockdown', on: true }); s.send({ t: 'move', squad: q.id, x: q.x + 30, z: q.z }); s.send({ t: 'removeEvac', id: s.evacs[0].id }); s.step();
+    expect(s.lockdown).toBe(false); expect([q.x, q.z]).toEqual(at); expect(s.evacs).toHaveLength(zones);
+  });
+
   it('kills a brute at the edge of an air strike', () => {
     const s = stage(), p = street(s), z = s.uid[s.spawn(Kind.Zom, ZRole.Brute, p.x + 8, p.z)];
     s.busy[s.indexOf(z)] = 9; s.send({ t: 'strike', ...p }); run(s, 3.6);
