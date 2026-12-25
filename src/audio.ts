@@ -1,3 +1,4 @@
+import { store } from './store';
 /** the sounds to leave out first when a great many are playing */
 const QUIET = new Set(['shot', 'flame', 'hit', 'die', 'bang', 'bite', 'turn', 'scream']);
 
@@ -13,7 +14,7 @@ export class Audio {
   private beat = 0;
   private moodAt = -1;
   private live = 0;
-  muted = localStorage.getItem('zs-mute') === '1';
+  muted = store.get('zs-mute') === '1';
 
   /** browsers only allow sound after the first tap or key */
   wake(): void {
@@ -34,7 +35,7 @@ export class Audio {
     const chop = c.createGain(); chop.gain.value = 0.5; const lfo = c.createOscillator(); lfo.type = 'sawtooth'; lfo.frequency.value = 11; const la = c.createGain(); la.gain.value = 0.5; lfo.connect(la).connect(chop.gain); lfo.start();
     n.connect(lp).connect(chop).connect(this.rotor).connect(this.out); n.start();
   }
-  mute(on: boolean): void { this.muted = on; localStorage.setItem('zs-mute', on ? '1' : '0'); if (this.c) this.out.gain.setTargetAtTime(on ? 0 : 0.7, this.c.currentTime, 0.05); }
+  mute(on: boolean): void { this.muted = on; store.set('zs-mute', on ? '1' : '0'); if (this.c) this.out.gain.setTargetAtTime(on ? 0 : 0.7, this.c.currentTime, 0.05); }
 
   /** tension 0..1 follows the horde; near = how close a helicopter is */
   mood(tension: number, near: number, running: boolean): void {

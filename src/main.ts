@@ -4,6 +4,7 @@ import '@fontsource/overpass/latin-900.css';
 import './style.css';
 import { TIERS, View, type Hover, type Tier } from './render/view';
 import { COST, DT, GAME_LENGTH, HOURS, Kind, Sim, type Level, type Side, type ToolId } from './sim/sim';
+import { store } from './store';
 import { Commander } from './sim/commander';
 import { Audio } from './audio';
 import { ICON } from './ui/icons';
@@ -16,7 +17,7 @@ let touch = matchMedia('(pointer: coarse)').matches;
 document.body.classList.toggle('touch', touch);
 
 function chooseTier(): Tier {
-  const asked = query.get('q') ?? localStorage.getItem('zs-tier');
+  const asked = query.get('q');
   if (asked === 'low' || asked === 'mid' || asked === 'high') return TIERS[asked];
   const cores = navigator.hardwareConcurrency || 4;
   return touch ? (cores >= 6 ? TIERS.mid : TIERS.low) : cores >= 8 ? TIERS.high : TIERS.mid;
@@ -403,12 +404,12 @@ const COACH: Record<'command' | 'plague', Tip[]> = {
 };
 /** each hint gets this many seconds of play, once a game, and never again after the player has done it */
 const TIP_TIME = 14;
-const tipsDone = new Set((localStorage.getItem('zs-tips') ?? '').split(','));
+const tipsDone = new Set((store.get('zs-tips') ?? '').split(','));
 const tipLeft = new Map<string, number>();
 let tipRest = 0, tip: Tip | null = null;
 function coachDid(what: string): void {
   if (tip?.done === what) tipRest = 3;
-  if (!tipsDone.has(what)) { tipsDone.add(what); localStorage.setItem('zs-tips', [...tipsDone].join(',')); }
+  if (!tipsDone.has(what)) { tipsDone.add(what); store.set('zs-tips', [...tipsDone].join(',')); }
 }
 function coach(dt: number): void {
   const busy = tool !== null || driving !== null || paused || performance.now() < flashUntil;
@@ -540,7 +541,7 @@ function hover(): Hover {
 function ended(): void {
   const r = sim.over!, n = sim.count, pct = Math.round(r.share * 100), plague = sim.side === 'plague';
   audio.play(r.won ? 'win' : 'lose'); if (driving !== null) drive(null);
-  const key = `zs-best-${sim.side}-${sim.level}`, score = plague ? 100 - pct : pct, best = Number(localStorage.getItem(key) ?? -1); if (score > best && sim.side !== 'watch') localStorage.setItem(key, String(score));
+  const key = `zs-best-${sim.side}-${sim.level}`, score = plague ? 100 - pct : pct, best = Number(store.get(key) ?? -1); if (score > best && sim.side !== 'watch') store.set(key, String(score));
   const box = $('#end .sign'); box.className = `sign ${r.won ? 'green' : 'red'}`;
   $('#end h2').textContent = plague ? (r.won ? 'The city is yours' : r.reason === 'contained' ? 'You were wiped out' : 'Sunrise came too soon') : r.reason === 'fallen' ? (r.won ? 'The city fell, but most got out' : 'The city has fallen') : r.reason === 'contained' ? 'Outbreak contained' : r.won ? 'The city made it to sunrise' : 'Sunrise, but at a terrible price';
   $('#end .sum').textContent = `${r.saved} of ${n.start} people survived, ${pct}%.${sim.side !== 'watch' && best >= 0 ? (score > best ? ' Your best yet.' : ` Your best is ${best}%${plague ? ' infected or lost' : ''}.`) : ''}`;
@@ -574,17 +575,11 @@ function ambience(): void {
 
 // ---------- the loop ----------
 
-let last = performance.now(), acc = 0, slow = 0, frames = 0, since = last;
+let last = performance.now(), acc = 0, slow = 0;
+/** the view lowers and raises its own quality to hold a steady rate */
 function tune(ms: number): void {
-  // slide the resolution to hold a steady rate; drop the glow if that is not enough
-  slow += (ms - slow) * 0.04;
-  if (query.has('q')) return;
-  if (++frames < 90) return;
-  const cool = performance.now() - since > 1600;
-  if (!cool || document.hidden) return;
-  if (slow > 21 && view.scale > 0.65) { view.scale = Math.max(0.65, view.scale - 0.12); view.resize(innerWidth, innerHeight); since = performance.now(); }
-  else if (slow > 26 && view.tier.name !== 'low' && view.scale <= 0.65) { localStorage.setItem('zs-tier', view.tier.name === 'high' ? 'mid' : 'low'); since = Infinity; }
-  else if (slow < 13 && view.scale < 1) { view.scale = Math.min(1, view.scale + 0.06); view.resize(innerWidth, innerHeight); since = performance.now() + 2500; }
+  slow += (Math.min(ms, 100) - slow) * 0.04;
+  if (!query.has('q') && !document.hidden) view.pace(ms);
 }
 function loop(now: number): void {
   requestAnimationFrame(loop);

@@ -61,7 +61,7 @@ You can give orders while paused. A warning at the edge of the screen takes you 
 | Soldiers | Blue; flamers orange, medics white, police navy | Hold where you send them and step back when crowded. Three bites and they are infected |
 | Walkers | Green skin, arms out | Follow people and noise, beat on doors and barricades |
 | Runners | Red shirts | Twice as fast, easier to stop |
-| Brutes | Huge and dark | Break doors and barricades ten times faster |
+| Brutes | Huge, purple and green | Break doors and barricades ten times faster |
 | Screamers | Pale | Call everyone nearby |
 
 A bitten person turns in 7 to 13 seconds. Behind a broken door it goes faster, and windows flash red while it happens. Four times a night the sewers burst open; diamonds on the clock show when.
