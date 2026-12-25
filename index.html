@@ -32,9 +32,13 @@
         <button id="b-menu" class="sq" title="Menu (Esc)"></button>
       </div>
     </header>
-    <ol id="news" aria-live="polite"></ol>
-    <div id="coach" class="sign yellow" hidden></div>
+    <div id="slot">
+      <button id="halt" class="sign red" hidden><span>Paused</span><b>Carry on</b></button>
+      <div id="stage" hidden><button id="letgo" class="plain">Let go</button><p id="hands-help" class="sign yellow"></p></div>
+      <div id="coach" class="sign yellow" hidden></div>
+    </div>
     <div id="bottom">
+      <ol id="news" aria-live="polite"></ol>
       <div id="card" class="sign white" hidden></div>
       <div id="place" hidden><p></p><button id="p-yes" class="go">Place here</button><button id="p-no" class="plain">Cancel</button></div>
       <div id="tools"><div id="purse"><b id="money">0</b><span id="money-name">supplies</span></div><div id="signs"></div></div>
@@ -43,8 +47,6 @@
       <div id="stick"><i></i></div>
       <button id="act">Act</button>
       <button id="run" aria-pressed="true">Run</button>
-      <button id="letgo" class="plain">Let go</button>
-      <p id="hands-help" class="sign yellow"></p>
     </div>
   </div>
 
@@ -54,8 +56,9 @@
       <h1>Zombie Sim</h1>
       <p id="where"></p>
     </div>
+    <p id="first">Pick a side and the night begins.</p>
     <div class="modes">
-      <button data-side="command" class="mode blue"><b>Save the city</b><span>Direct soldiers, block streets and fly people out before sunrise.</span></button>
+      <button data-side="command" class="mode blue"><em>Start here</em><b>Save the city</b><span>Set a landing zone, guard it with soldiers and get people out before sunrise.</span></button>
       <button data-side="plague" class="mode yellow"><b>Be the outbreak</b><span>Infect, mutate and swarm. The army fights back on its own.</span></button>
       <button data-side="watch" class="mode white"><b>Just watch</b><span>Let it all play out, and step into anyone's shoes.</span></button>
     </div>
@@ -65,11 +68,12 @@
       </fieldset>
       <label class="seed">City number <input id="seed" inputmode="numeric" maxlength="6" autocomplete="off" /></label>
       <button id="reroll" class="plain">New city</button>
+      <button id="how" class="go">How to play</button>
     </div>
   </main>
 
-  <dialog id="end"><div class="sign green"><h2></h2><p class="sum"></p><dl></dl><canvas id="graph" width="640" height="150"></canvas><div class="row"><button class="go" id="again">Play this city again</button><button class="plain" id="fresh">New city</button><button class="plain" id="share">Copy link</button><button class="plain" id="home">Menu</button></div></div></dialog>
-  <dialog id="paused"><div class="sign blue"><h2>Paused</h2><div class="keys"></div><div class="row"><button class="go" id="resume">Carry on</button><button class="plain" id="restart">Start again</button><button class="plain" id="quit">Menu</button></div></div></dialog>
+  <dialog id="end"><div class="sign green"><h2 tabindex="-1" autofocus></h2><p class="sum"></p><dl></dl><canvas id="graph" width="640" height="150"></canvas><div class="row"><button class="go" id="again">Play this city again</button><button class="plain" id="fresh">New city</button><button class="plain" id="share">Copy link</button><button class="plain" id="home">Menu</button></div></div></dialog>
+  <dialog id="paused"><div class="sign blue"><h2>Paused</h2><p class="goal"></p><div class="keys"></div><div class="row"><button class="go" id="resume">Carry on</button><button class="plain" id="restart">Start again</button><button class="plain" id="quit">Menu</button></div></div></dialog>
   <script type="module" src="/src/main.ts"></script>
 </body>
 </html>
