@@ -50,7 +50,8 @@ export class Commander {
       else if (guards.length < 7 && this.can('rifle')) { const c = this.standOff(p); this.order({ t: 'squad', type: 'rifle', ...c }); }
     }
 
-    if (guards.length > 2 && s.supplies > 60) this.wall(packs);
+    // most people are still at home early on, which is when walls and boarded doors save the most
+    if (guards.length) this.wall(packs);
 
     guards.forEach((q, k) => {
       const lead = q.members[0];
@@ -70,7 +71,13 @@ export class Commander {
       for (const p of packs) { const d = Math.hypot(p.x - s.x[lead], p.z - s.z[lead]) + (p.n > 25 ? 50 : 0); if (d < bd) { bd = d; best = p; } }
       if (best && bd > 15) { const c = this.standOff(best, s.x[lead], s.z[lead]); if (Math.hypot(c.x - q.x, c.z - q.z) > 9) this.order({ t: 'move', squad: q.id, ...c }); }
     });
-    for (const m of medics) if (evac && Math.hypot(m.x - evac.x, m.z - evac.z) > 7) this.order({ t: 'move', squad: m.id, x: evac.x - 4, z: evac.z });
+    // medics go where people have just been bitten, and wait by the landing zone otherwise
+    const calls = s.city.buildings.filter((b) => s.b[b.id].infested > 0 && s.b[b.id].inside > 3).map((b) => ({ x: b.doorX, z: b.doorZ, n: s.b[b.id].inside }));
+    for (const m of medics) {
+      let to = evac ? { x: evac.x - 4, z: evac.z } : null, bs = 0;
+      for (const c of calls) { const score = c.n - Math.hypot(c.x - m.x, c.z - m.z) * 0.25; if (score > bs) { bs = score; to = this.standOff(c, m.x, m.z, 8); } }
+      if (to && Math.hypot(m.x - to.x, m.z - to.z) > 7) this.order({ t: 'move', squad: m.id, ...to });
+    }
   }
 
   /** gather a crowd in the open and hit it, or at least pull it away from the landing zone */
@@ -120,7 +127,7 @@ export class Commander {
   /** wall off and board up the fullest homes that a pack is getting close to */
   private wall(packs: Pack[]): void {
     const s = this.sim, all = s.city.buildings;
-    if (!this.can('barricade') || s.time - this.lastWall < 12) return;
+    if (!this.can('barricade') || s.time - this.lastWall < 40) return;
     const due = s.surges.filter((q) => q.warned && !q.done).map((q) => ({ x: q.x, z: q.z, n: q.n }));
     const near = [...due, ...packs.filter((p) => p.n >= 4)];
     const open = all.filter((b) => { const q = s.b[b.id]; return !q.gone && !q.infested && !q.burning && q.inside > 3 && !s.boarded(b.id); });
@@ -140,8 +147,8 @@ export class Commander {
     if (best) { this.order({ t: 'barricade', ...best }); this.lastWall = s.time; }
   }
 
-  private standOff(p: { x: number; z: number }, fx = 0, fz = 0): { x: number; z: number } {
-    const d = Math.hypot(p.x - fx, p.z - fz) + 0.1, back = Math.min(16, d);
+  private standOff(p: { x: number; z: number }, fx = 0, fz = 0, gap = 16): { x: number; z: number } {
+    const d = Math.hypot(p.x - fx, p.z - fz) + 0.1, back = Math.min(gap, d);
     const c = this.sim.nearOpen(p.x - ((p.x - fx) / d) * back, p.z - ((p.z - fz) / d) * back);
     return { x: cellX(c), z: cellZ(c) };
   }

@@ -164,4 +164,10 @@ describe('simulation', () => {
     expect(s.barricades).toHaveLength(1); expect(s.b[b.id].door).toBeGreaterThanOrEqual(was + 100); expect(s.boarded(b.id)).toBe(true);
     const far = s.city.buildings.find((q) => Math.hypot(q.doorX - b.doorX, q.doorZ - b.doorZ) > 60)!; expect(s.boarded(far.id)).toBe(false);
   });
+
+  it('cures the bitten behind a broken door when a medic stands outside', () => {
+    const s = stage(), b = s.city.buildings.find((q) => s.b[q.id].inside > 6 && Math.abs(q.x) < 80 && Math.abs(q.z) < 80)!;
+    s.b[b.id].infested = 1; s.spawn(Kind.Sol, SRole.Medic, b.doorX + 1, b.doorZ);
+    run(s, 8); expect(s.count.cured).toBeGreaterThan(0);
+  });
 });

@@ -18,18 +18,23 @@ export type ToolId =
   | 'infect' | 'howl' | 'runners' | 'brute' | 'screamer' | 'blackout';
 
 export const COST: Record<ToolId, number> = {
-  rifle: 40, flame: 55, medic: 45, barricade: 15, siren: 20, strike: 60, evac: 30,
+  rifle: 40, flame: 55, medic: 30, barricade: 10, siren: 15, strike: 70, evac: 30,
   infect: 20, howl: 10, runners: 25, brute: 40, screamer: 30, blackout: 45,
 };
 export const STRIKE_R = 11;
 export const MUTATE_R = 10;
 export const BLACKOUT_R = 34;
+export const HEAL_R = 12;
 /** a barricade crew also boards up the doors this close to it */
-export const BOARD_R = 18;
-export const BOARDS = 120;
+export const BOARD_R = 20;
+export const BOARDS = 180;
 export const HOURS_START = 18;
 export const HOURS = 12;
 export const GAME_LENGTH = 420;
+/** seconds a sewer takes to empty */
+const SURGE_TIME = 12;
+/** how many metres closer than it is a siren sounds */
+const SIREN_PULL = 28;
 
 export type Command =
   | { t: 'squad'; type: SquadType; x: number; z: number }
@@ -49,15 +54,15 @@ export interface Flame { x: number; z: number; t: number; b: number }
 export interface BState { hp: number; door: number; inside: number; infested: number; burning: number; gone: boolean; dark: boolean; fuse: number; reveal: number }
 export interface News { t: number; text: string; tone: 'info' | 'bad' | 'good'; x?: number; z?: number }
 export interface Fx { k: string; x: number; z: number; a: number; b: number; h: number }
-export interface Surge { at: number; x: number; z: number; n: number; warned: boolean; done: boolean }
+export interface Surge { at: number; x: number; z: number; n: number; warned: boolean; done: boolean; left?: number }
 export interface Result { won: boolean; reason: 'dawn' | 'contained' | 'fallen'; saved: number; share: number }
 
 const SPEED = { civWalk: 1.7, civRun: 5, civTired: 3.5, sol: 4.4, zom: [2.5, 5.6, 2.2, 3.6] };
 const ZHP = [3, 2, 34, 4];
 const LEVELS: Record<Level, { start: number; surge: number; income: number; bank: number; turn: number; speed: number }> = {
-  calm: { start: 6, surge: 0.7, income: 1.3, bank: 150, turn: 1.25, speed: 0.92 },
-  hard: { start: 11, surge: 1.4, income: 1, bank: 120, turn: 1, speed: 1 },
-  nightmare: { start: 16, surge: 1.9, income: 0.85, bank: 100, turn: 0.75, speed: 1.1 },
+  calm: { start: 6, surge: 0.6, income: 1.3, bank: 150, turn: 1.25, speed: 0.92 },
+  hard: { start: 11, surge: 1.35, income: 1, bank: 120, turn: 1, speed: 1 },
+  nightmare: { start: 16, surge: 1.5, income: 0.85, bank: 100, turn: 0.75, speed: 1.1 },
 };
 /** when a player runs the infection the levels turn round: calm means a weak defence, nightmare a strong one */
 const PLAGUE_LEVELS: typeof LEVELS = {
@@ -253,8 +258,11 @@ export class Sim {
     let c = this.openCell();
     for (let t = 0; t < 60; t++) { c = this.openCell(); const d = Math.hypot(cellX(c), cellZ(c)); if (d > 55 && d < 95) break; }
     const x = cellX(c), z = cellZ(c);
+    // a few at each of several corners, so that no single air strike ends it
+    let gx = x, gz = z;
     for (let k = 0; k < n; k++) {
-      const p = this.nearOpen(x + this.rng.range(-5, 5), z + this.rng.range(-5, 5));
+      if (k % 4 === 0 && k) { const a = this.rng.range(0, 6.28), d = this.rng.range(22, 38); gx = Math.max(12 - HALF, Math.min(HALF - 12, x + Math.cos(a) * d)); gz = Math.max(12 - HALF, Math.min(HALF - 12, z + Math.sin(a) * d)); }
+      const p = this.nearOpen(gx + this.rng.range(-4, 4), gz + this.rng.range(-4, 4));
       const i = this.spawn(Kind.Zom, k === 1 ? ZRole.Runner : ZRole.Walker, cellX(p), cellZ(p));
       this.pose[i] = Pose.Rise; this.busy[i] = 1.5;
     }
@@ -649,7 +657,7 @@ export class Sim {
       if (!s.gone && s.inside > 0) this.prey.seed(b.door, (this.lockdown ? 30 : 22) - Math.min(10, s.inside * 0.3));
     }
     for (const n of this.noises) this.prey.seed(n.cell, 30 - n.loud);
-    for (const s of this.sirens) this.prey.seed(this.nearOpen(s.x, s.z), -45);
+    for (const s of this.sirens) this.prey.seed(this.nearOpen(s.x, s.z), -SIREN_PULL);
     this.prey.run(this.costZ, 95);
     for (let c = 0; c < dg.length; c++) this.costH[c] = this.costS[c] >= FAR ? FAR : this.costS[c] + dg[c];
     for (const f of this.flames) { const c = cellOf(f.x, f.z); if (this.costH[c] < FAR) this.costH[c] += 60; }
@@ -697,13 +705,16 @@ export class Sim {
       if (!s.done && t > s.at) {
         s.done = true;
         this.emit('surge', s.x, s.z);
-        for (let k = 0; k < s.n; k++) {
-          const c = this.nearOpen(s.x + this.rng.range(-5, 5), s.z + this.rng.range(-5, 5));
-          const r = this.rng.next();
-          const i = this.spawn(Kind.Zom, k === 0 && s.n > 18 ? ZRole.Brute : k === 1 ? ZRole.Screamer : r < 0.25 ? ZRole.Runner : ZRole.Walker, cellX(c), cellZ(c));
-          if (i >= 0) { this.pose[i] = Pose.Rise; this.busy[i] = this.rng.range(0.8, 2.5); }
-        }
-        this.say(`${s.n} infected have broken out of the sewers.`, 'bad', s.x, s.z);
+        s.left = s.n;
+        this.say(`${s.n} infected are breaking out of the sewers.`, 'bad', s.x, s.z);
+      }
+      // they climb out one after another, so an air strike on the spot cannot catch them all
+      while (s.left && s.n - s.left <= ((t - s.at) / SURGE_TIME) * s.n) {
+        const k = s.n - s.left--;
+        const c = this.nearOpen(s.x + this.rng.range(-5, 5), s.z + this.rng.range(-5, 5));
+        const r = this.rng.next();
+        const i = this.spawn(Kind.Zom, k === 0 && s.n > 18 ? ZRole.Brute : k === 1 ? ZRole.Screamer : r < 0.25 ? ZRole.Runner : ZRole.Walker, cellX(c), cellZ(c));
+        if (i >= 0) { this.pose[i] = Pose.Rise; this.busy[i] = this.rng.range(0.8, 2); }
       }
     }
 
@@ -766,6 +777,7 @@ export class Sim {
       if (s.burning > 2 && this.rng.chance(0.3)) { this.leave(i, 8); continue; }
       if (s.infested > 0) {
         if (this.turning[i]) continue;
+        if (this.safe[i] > this.time) { if (this.rng.chance(0.2)) this.leave(i, 12); continue; } // cured in time, so get out
         const roll = this.rng.next();
         if (roll < Math.min(0.5, (s.infested / (s.inside + 1)) * 0.5)) { this.turning[i] = this.rng.range(2, 5); this.biomass += 3; }
         else if (roll > 0.88) this.leave(i, 12);
@@ -1071,11 +1083,24 @@ export class Sim {
   }
 
   private heal(i: number): void {
-    const p = this.nearest(this.x[i], this.z[i], 9, 1, (k) => this.kind[k] !== Kind.Zom && (this.turning[k] > 0 || (this.kind[k] === Kind.Sol && this.hp[k] < 3)));
-    if (p < 0 || this.cool[i] > 0.4) return;
-    this.cool[i] = 1.1;
+    const p = this.nearest(this.x[i], this.z[i], HEAL_R, 1, (k) => this.kind[k] !== Kind.Zom && (this.turning[k] > 0 || (this.kind[k] === Kind.Sol && this.hp[k] < 3)));
+    if (this.cool[i] > 0.4) return;
+    if (p < 0) { this.houseCall(i); return; }
+    this.cool[i] = 0.9;
     if (this.turning[p] > 0) { this.turning[p] = 0; this.safe[p] = this.time + 10; this.count.cured++; this.fear[p] = 3; if (this.kind[p] === Kind.Sol) this.hp[p] = 2; } else this.hp[p]++;
     this.emit('heal', this.x[p], this.z[p], this.x[i], this.z[i]);
+  }
+
+  /** with no one to treat outside, reach the bitten behind a broken door */
+  private houseCall(i: number): void {
+    for (const b of this.city.buildings) {
+      if (!this.b[b.id].infested || !this.b[b.id].inside || Math.hypot(b.doorX - this.x[i], b.doorZ - this.z[i]) > HEAL_R) continue;
+      for (let k = 0; k < this.top; k++) if (this.alive[k] && this.inside[k] === b.id + 1 && this.turning[k] > 0) {
+        this.cool[i] = 0.9; this.turning[k] = 0; this.safe[k] = this.time + 10; this.count.cured++;
+        this.emit('heal', b.doorX, b.doorZ, this.x[i], this.z[i]);
+        return;
+      }
+    }
   }
 
   private move(i: number): void {
@@ -1151,7 +1176,7 @@ export class Sim {
     if (well === 0) return done(n.evacuated > n.start * 0.5, 'fallen');
     if (this.time >= GAME_LENGTH) return done((n.evacuated + well) / n.start >= 0.5, 'dawn');
     if (this.side === 'plague' && (n.zom > 0 || this.biomass >= COST.infect)) return;
-    if (n.zom === 0 && n.bitten === 0 && this.surges.every((s) => s.done) && this.drops.length === 0) done((n.evacuated + well) / n.start >= 0.5, 'contained');
+    if (n.zom === 0 && n.bitten === 0 && this.surges.every((s) => s.done && !s.left) && this.drops.length === 0) done((n.evacuated + well) / n.start >= 0.5, 'contained');
   }
 
   indexOf(uid: number): number { for (let i = 0; i < this.top; i++) if (this.alive[i] && this.uid[i] === uid) return i; return -1; }
