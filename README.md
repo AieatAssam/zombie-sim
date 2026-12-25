@@ -4,7 +4,7 @@ A living city, one night, and an infection. Save the people, become the outbreak
 
 **[Play it in your browser](https://aieatassam.github.io/zombie-sim/)** on a computer or a phone. Nothing to install.
 
-![North Lenox at night, with people crowding around a landing zone](screenshot-v9.png)
+![North Lenox at night, with people crowding around a landing zone](screenshot-v10.png)
 
 ## Three ways to play
 

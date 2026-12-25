@@ -143,9 +143,9 @@ export class People {
       uniforms: {}, transparent: true, depthWrite: false, depthFunc: THREE.GreaterDepth,
       vertexShader: `${HEAD.replace('varying vec3 vCol; varying float vHot; varying float vEye; varying float vSelf;', '')} varying vec4 vC;
         void main(){ vec3 p = position, n = normal; human(p, n); float w = floor(iLegs.w / 100.0);
-          vC = w < 0.5 ? vec4(0.6, 0.3, 0.13, 0.3) : w < 1.5 ? vec4(0.3, 0.62, 0.1, 0.36) : vec4(0.25, 0.6, 1.0, 0.45); 
+          vC = w < 0.5 ? vec4(1.0, 0.62, 0.12, 0.5) : w < 1.5 ? vec4(0.4, 0.95, 0.1, 0.55) : vec4(0.2, 0.6, 1.0, 0.65); 
           gl_Position = iAnim.z > 0.0 || iPos.y < -0.1 ? vec4(9.0, 9.0, 9.0, 1.0) : projectionMatrix * viewMatrix * vec4(p, 1.0); }`,
-      fragmentShader: 'varying vec4 vC; void main(){ gl_FragColor = vC; }',
+      fragmentShader: 'varying vec4 vC; void main(){ float s = step(0.5, fract((gl_FragCoord.x + gl_FragCoord.y) / 6.0)); gl_FragColor = vec4(vC.rgb, vC.a * mix(0.12, 1.0, s)); }', // striped, so it reads as a sign and not a stain
     });
     ghost.stencilWrite = true; ghost.stencilRef = 1; ghost.stencilFunc = THREE.NotEqualStencilFunc; ghost.stencilZPass = THREE.ReplaceStencilOp; ghost.stencilZFail = THREE.KeepStencilOp;
     this.ghost = new THREE.Mesh(g, ghost);
