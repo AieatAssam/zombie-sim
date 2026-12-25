@@ -19,6 +19,9 @@ export class Pace {
   private wait = 12;
   private trial = 0;
   private rest = 1.5;
+  private from = 0;
+  private before = 0;
+  private hold = 0;
   constructor(name: Rung['name']) { this.at = this.top = LADDER.findIndex((r) => r.name === name); }
 
   /** ms since the last frame; returns the new setting when it should change */
@@ -27,10 +30,15 @@ export class Pace {
     const s = ms / 1000;
     this.mean += (Math.min(ms, 80) - this.mean) * Math.min(1, s * 2.5);
     if (this.rest > 0) { this.rest -= s; return null; }
+    if (this.hold > 0) { this.hold -= s; return null; }
     if (this.trial > 0) { this.trial -= s; if (this.trial <= 0) this.wait = Math.max(12, this.wait / 2); }
     this.bad = this.mean > SLOW ? this.bad + s : 0;
     this.good = this.mean < EASY ? this.good + s : 0;
+    // the cheapest picture is no faster than the one we left: a power saver or slow rules hold the rate, so give the picture back
+    if (this.bad > 1.5 && this.at === LADDER.length - 1 && this.before > 0 && this.mean > this.before * 0.9) { this.hold = 600; this.before = 0; return this.go(this.from); }
+    if (this.good > 0.5) this.before = 0;
     if (this.bad > 1.5 && this.at < LADDER.length - 1) {
+      if (!this.before) { this.before = this.mean; this.from = this.at; }
       if (this.trial > 0) { this.wait = Math.min(240, this.wait * 2); this.trial = 0; }
       // far too slow: do not walk down one step at a time
       return this.go(Math.min(LADDER.length - 1, this.at + (this.mean > 45 ? 2 : 1)));

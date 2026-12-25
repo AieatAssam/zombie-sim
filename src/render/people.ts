@@ -51,7 +51,7 @@ function body(far = false): THREE.BufferGeometry {
 
 const HEAD = `
   attribute vec3 ext; attribute vec4 iPos; attribute vec4 iAnim; attribute vec4 iSkin; attribute vec4 iShirt; attribute vec4 iLegs;
-  varying vec3 vCol; varying float vHot; varying float vEye;
+  varying vec3 vCol; varying float vHot; varying float vEye; varying float vSelf;
   mat3 rx(float a){ float c = cos(a), s = sin(a); return mat3(1.0,0.0,0.0, 0.0,c,s, 0.0,-s,c); }
   mat3 ry(float a){ float c = cos(a), s = sin(a); return mat3(c,0.0,-s, 0.0,1.0,0.0, s,0.0,c); }
   mat3 rz(float a){ float c = cos(a), s = sin(a); return mat3(c,s,0.0, -s,c,0.0, 0.0,0.0,1.0); }
@@ -121,14 +121,15 @@ export class People {
       float slot = floor(ext.y + 0.5);
       vCol = slot == 0.0 ? iSkin.rgb : slot == 1.0 ? (iLegs.w >= 100.0 && iLegs.w < 200.0 && (ext.x == 3.0 || ext.x == 4.0) ? iSkin.rgb : iShirt.rgb) : slot == 2.0 ? iLegs.rgb : slot == 4.0 ? iSkin.rgb * 0.0 + fract(iSkin.w * vec3(1.0, 256.0, 65536.0)) : color;
       if (iAnim.z > 0.0) vCol *= 0.42; // the fallen must not outshine the living
-      vHot = iShirt.w; float fac = floor(iLegs.w / 100.0); vEye = slot == 5.0 ? (fac == 1.0 ? 1.0 : fac == 2.0 && ext.z > 0.5 ? 2.0 : 0.0) : 0.0;`;
+      vHot = iShirt.w; float fac = floor(iLegs.w / 100.0); vSelf = 1.0;
+      if (fac == 1.0) { vCol *= slot == 0.0 ? 0.55 : 0.7; vSelf = 0.45; } // the infected stay readable but dimmer than people vEye = slot == 5.0 ? (fac == 1.0 ? 1.0 : fac == 2.0 && ext.z > 0.5 ? 2.0 : 0.0) : 0.0;`;
     const mat = patch(new THREE.MeshLambertMaterial(), {
       head: `attribute vec3 color; vec3 posed;\n${HEAD}`,
       normal: 'posed = position; human(posed, objectNormal);',
       vertex: `transformed = posed; ${colour}`,
-      fragHead: 'varying vec3 vCol; varying float vHot; varying float vEye;',
+      fragHead: 'varying vec3 vCol; varying float vHot; varying float vEye; varying float vSelf;',
       color: 'diffuseColor.rgb = vCol * 1.12;',
-      glow: `totalEmissiveRadiance += vCol * (0.24 + 0.02 * uNight); if (vEye > 0.5) totalEmissiveRadiance += vEye > 1.5 ? vec3(0.2, 0.7, 1.0) * 0.8 : vec3(1.0, 0.16, 0.03) * (1.2 + 2.2 * uNight);
+      glow: `totalEmissiveRadiance += vCol * 0.26 * vSelf; if (vEye > 0.5) totalEmissiveRadiance += vEye > 1.5 ? vec3(0.2, 0.7, 1.0) * 0.8 : vec3(1.0, 0.16, 0.03) * (1.2 + 2.2 * uNight);
         totalEmissiveRadiance = mix(totalEmissiveRadiance, vec3(1.7, 0.6, 0.5), clamp(vHot * 4.0, 0.0, 0.85));`,
       lamp: 1.6,
     });
@@ -140,9 +141,9 @@ export class People {
     // the same crowd again, flat, only where a wall is in the way
     const ghost = new THREE.ShaderMaterial({
       uniforms: {}, transparent: true, depthWrite: false, depthFunc: THREE.GreaterDepth,
-      vertexShader: `${HEAD.replace('varying vec3 vCol; varying float vHot; varying float vEye;', '')} varying vec4 vC;
+      vertexShader: `${HEAD.replace('varying vec3 vCol; varying float vHot; varying float vEye; varying float vSelf;', '')} varying vec4 vC;
         void main(){ vec3 p = position, n = normal; human(p, n); float w = floor(iLegs.w / 100.0);
-          vC = w < 0.5 ? vec4(1.0, 0.72, 0.4, 0.24) : w < 1.5 ? vec4(0.3, 0.62, 0.1, 0.36) : vec4(0.25, 0.6, 1.0, 0.45); 
+          vC = w < 0.5 ? vec4(0.6, 0.3, 0.13, 0.3) : w < 1.5 ? vec4(0.3, 0.62, 0.1, 0.36) : vec4(0.25, 0.6, 1.0, 0.45); 
           gl_Position = iAnim.z > 0.0 || iPos.y < -0.1 ? vec4(9.0, 9.0, 9.0, 1.0) : projectionMatrix * viewMatrix * vec4(p, 1.0); }`,
       fragmentShader: 'varying vec4 vC; void main(){ gl_FragColor = vC; }',
     });

@@ -12,7 +12,7 @@ import { C, cellX, cellZ } from '../sim/world';
 
 export interface Tier { name: 'low' | 'mid' | 'high'; pixel: number; samples: number; bloom: boolean; shadow: number; live: boolean; ground: number; decal: number; bits: number }
 export const TIERS: Record<Tier['name'], Tier> = {
-  low: { name: 'low', pixel: 1, samples: 0, bloom: false, shadow: 1024, live: false, ground: 2048, decal: 1024, bits: 700 },
+  low: { name: 'low', pixel: 1.25, samples: 0, bloom: false, shadow: 1024, live: false, ground: 2048, decal: 1024, bits: 700 },
   mid: { name: 'mid', pixel: 1.5, samples: 2, bloom: true, shadow: 2048, live: false, ground: 2048, decal: 1024, bits: 1400 },
   high: { name: 'high', pixel: 2, samples: 4, bloom: true, shadow: 4096, live: true, ground: 4096, decal: 2048, bits: 2400 },
 };
@@ -65,6 +65,7 @@ export class View {
   private v = new THREE.Vector3();
   private lit = new THREE.Vector3();
   private barMark = -1;
+  private barCount = 0;
   private wrecks = new Uint8Array(0);
   private governor: Pace;
   private jets: { g: THREE.Group; x: number; z: number; t: number }[] = [];
@@ -173,12 +174,12 @@ export class View {
     U.uNight.value = night; U.uLamp.value = Math.min(1, Math.max(0, (night - 0.18) * 2.2));
     // the sun sets in the west, the moon crosses, the sun returns in the east
     const moon = night > 0.55, dir = U.uSun.value, was = this.lit;
-    if (moon) dir.copy(MOON); else { const a = dusk ? 2.45 : -0.75; dir.set(Math.cos(a), dusk ? 0.42 + 0.3 * day : 0.3 + 0.34 * day, Math.sin(a)).normalize(); }
+    if (moon) dir.copy(MOON); else { const a = dusk ? 2.45 : -0.75; dir.set(Math.cos(a), dusk ? 0.42 + 0.3 * day : 0.16 + 0.44 * day, Math.sin(a)).normalize(); }
     if (dir.distanceToSquared(was) > 1e-4 || (this.tier.live && !moon)) { was.copy(dir); this.stale = true; }
     this.sun.position.copy(dir).multiplyScalar(260);
     const fade = moon ? Math.min(1, (night - 0.55) * 5) : Math.min(1, Math.max(0, (0.55 - night) * 3.4));
     if (moon) this.sun.color.copy(SUN.moon); else this.sun.color.copy(dusk ? SUN.dusk : SUN.dawn).lerp(SUN.low, Math.min(1, night * (dusk ? 1.6 : 0.9)));
-    this.sun.intensity = (moon ? 1.5 : dusk ? 7 : 8.5) * fade;
+    this.sun.intensity = (moon ? 1.5 : dusk ? 7 : 8.5 + 4 * Math.min(1, Math.max(0, (p - 0.95) * 25))) * fade;
     this.sky.color.copy(dusk ? SKY.dusk : SKY.dawn).lerp(SKY.night, night); this.sky.groundColor.copy(SKY.earthDay).lerp(SKY.earthNight, night);
     this.sky.intensity = 1.75 - night * 0.35;
     const g = this.post.grade.uniforms;
@@ -246,7 +247,7 @@ export class View {
       }
       case 'boom': this.boom(f.x, f.z, f.a); break;
       case 'bigboom': this.strike(f.x, f.z); break;
-      case 'strike': { const g = jet(); this.scene.add(g); this.jets.push({ g, x: f.x, z: f.z, t: -3.2 }); break; }
+      case 'strike': { const g = jet(); g.children[0].castShadow = this.tier.live; this.scene.add(g); this.jets.push({ g, x: f.x, z: f.z, t: -3.2 }); break; }
       case 'collapse': {
         const q = sim.city.buildings[f.a], big = Math.min(3, Math.sqrt(q.w * q.d) / 8);
         // dust bursts out along the ground while the walls come down behind it, and is gone soon enough to show the ruin
@@ -349,16 +350,18 @@ export class View {
     for (const j of this.jets) { j.t += dt; j.g.position.set(j.x + j.t * 95, 34 + Math.abs(j.t) * 4, j.z + j.t * 48); j.g.rotation.y = Math.atan2(95, 48); if (dt > 0 && Math.abs(j.t) < 1.6) for (const s of [-0.6, 0.6]) this.bits.add(j.g.position.x - 4 + s, j.g.position.y, j.g.position.z - 2 - s, 0, 0, 0, 0.7, 0.6, 0.45, 0.5, 1.3, 3.2, 0.7, 1); if (j.t > -0.45 && j.t < 0) { const q = -j.t / 0.45; this.beams.add(j.x - q * 26, q * 34 + 6, j.z - q * 13, j.x - q * 18, q * 26, j.z - q * 9, 0.35, 4, 2.2, 0.8, 0.12); } }
     if (this.jets.some((j) => j.t > 2.6)) { for (const j of this.jets) if (j.t > 2.6) this.scene.remove(j.g); this.jets = this.jets.filter((j) => j.t <= 2.6); }
 
-    while (this.sirens.length < sim.sirens.length) { const s = sirenPost(); this.sirens.push(s); this.scene.add(s); }
-    this.sirens.forEach((m, i) => { const s = sim.sirens[i]; m.visible = !!s; if (s) { m.position.set(s.x, 0, s.z); const on = Math.sin(U.uTime.value * 9) > 0; this.maps.glow(s.x, s.z, 14, on ? 1.1 : 0.35, on ? 0.3 : 0.08, 0.04); } });
+    while (this.sirens.length < sim.sirens.length) { const s = sirenPost(); this.stale = true; this.sirens.push(s); this.scene.add(s); }
+    this.sirens.forEach((m, i) => { const s = sim.sirens[i]; if (m.visible !== !!s) { m.visible = !!s; this.stale = true; } if (s) { m.position.set(s.x, 0, s.z); const on = Math.sin(U.uTime.value * 9) > 0; this.maps.glow(s.x, s.z, 14, on ? 1.1 : 0.35, on ? 0.3 : 0.08, 0.04); } });
     for (const s of sim.strikes) { this.marks.put(s.x, s.z, STRIKE_R, 1, 1, 0.12, 0.05, 1); this.marks.put(s.x, s.z, STRIKE_R * Math.max(0.05, s.t / 3.2), 0, 1, 0.12, 0.05, 0.9); }
     for (const s of sim.surges) if (s.warned && !s.done) { const k = 0.5 + 0.5 * Math.sin(U.uTime.value * 6); this.marks.put(s.x, s.z, 7, 1, 1, 0.55, 0.05, 0.5 + k * 0.5); if (R() < dt * 10) this.bits.add(s.x + spread(1), 0.2, s.z + spread(1), spread(0.5), 2.5, spread(0.5), 0.7, 1.4, 1.8, 0.35, 0.55, 0.12, 0.45); }
 
     // barricades only change when one is built, falls into place or is beaten on
     let mark = sim.barricades.length;
-    for (const b of sim.barricades) mark = (mark * 31 + b.id * 7 + b.hp / b.max + Math.min(0.35, b.age) * 3) % 1e6;
+    for (const b of sim.barricades) mark = (mark * 31 + b.id * 7 + b.hp / b.max + Math.min(0.5, b.age) * 3) % 1e6;
     if (mark !== this.barMark) {
       this.barMark = mark;
+      if (sim.barricades.length !== this.barCount || sim.barricades.some((b) => b.age < 0.5)) this.stale = true; // damage alone is not worth a shadow pass
+      this.barCount = sim.barricades.length;
       let n = 0;
       const o = this.o;
       for (const b of sim.barricades) {
@@ -370,7 +373,6 @@ export class View {
         }
       }
       this.bars.count = n; this.bars.visible = n > 0; this.bars.instanceMatrix.needsUpdate = true; if (this.bars.instanceColor) this.bars.instanceColor.needsUpdate = true;
-      this.stale = true;
     }
 
     for (const f of sim.flames) {
@@ -419,7 +421,7 @@ export class View {
     this.orders(sim, hover);
     for (const p of this.pulses) { p.t -= sdt; const q = Math.max(0, p.t / p.life); this.maps.glow(p.x, p.z, p.r, p.c[0] * q, p.c[1] * q, p.c[2] * q); }
     if (this.pulses.some((p) => p.t <= 0)) this.pulses = this.pulses.filter((p) => p.t > 0);
-        this.bits.update(sdt); this.beams.update(sdt); this.debris.update(sdt); this.marks.update(dt);
+        this.bits.update(sdt); this.beams.update(sdt); this.debris.update(sdt); if (this.debris.settled) this.stale = true; this.marks.update(dt);
     if (hover.uid !== null) { const i = sim.indexOf(hover.uid); if (i >= 0 && this.rig.follow) { this.rig.follow.x = this.people.sx[i]; this.rig.follow.z = this.people.sz[i]; } }
     this.rig.update(dt, this.calm);
     const near = this.rig.follow ?? (hover.tool || hover.squad !== null ? (Math.abs(hover.x) < 130 ? hover : this.rig) : null), c = U.uClear.value;

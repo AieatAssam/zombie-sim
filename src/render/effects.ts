@@ -180,6 +180,9 @@ export class Debris {
   readonly mesh: THREE.InstancedMesh;
   private b: { p: THREE.Vector3; v: THREE.Vector3; r: THREE.Euler; s: number; t: number; rest: boolean; long: number }[] = [];
   private at = 0;
+  private moving = false;
+  /** true for the one frame in which the last piece came to rest */
+  settled = false;
   private o = new THREE.Object3D();
   private c = new THREE.Color();
   constructor(readonly cap = 420) {
@@ -205,6 +208,7 @@ export class Debris {
       if (d.p.y < d.s * 0.3) { d.p.y = d.s * 0.3; d.v.multiplyScalar(0.5); d.v.y = Math.abs(d.v.y) * 0.5; if (d.v.length() < 0.6 || d.t > 6) d.rest = true; }
       this.o.position.copy(d.p); this.o.rotation.copy(d.r); this.o.scale.set(d.s * d.long, d.s, d.s); this.o.updateMatrix(); this.mesh.setMatrixAt(i, this.o.matrix);
     });
+    this.settled = this.moving && !moved; this.moving = moved;
     if (moved) this.mesh.instanceMatrix.needsUpdate = true;
   }
 }
