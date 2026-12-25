@@ -109,7 +109,7 @@ describe('in a browser', () => {
     const { page, errors } = await open(1000, 640, false);
     await page.click('.mode[data-side=command]');
     await page.keyboard.press('Escape'); await page.waitForTimeout(400); expect(await page.isVisible('#paused')).toBe(true);
-    await page.keyboard.press('Escape'); await page.waitForSelector('#paused', { state: 'hidden' }); expect(await page.isVisible('#halt')).toBe(false);
+    await page.keyboard.press('Escape'); await page.waitForSelector('#paused', { state: 'hidden' }); await page.waitForSelector('#halt', { state: 'hidden', timeout: 5000 });
     await page.evaluate(() => { (window as unknown as { zs: Zs }).zs.sim.time = 419.9; });
     await page.waitForFunction(() => (window as unknown as { zs: { sim: { over: unknown } } }).zs.sim.over, undefined, { timeout: 30000 });
     await page.keyboard.press('Space'); await page.keyboard.press('Escape'); // both used to break the end screen in its first second

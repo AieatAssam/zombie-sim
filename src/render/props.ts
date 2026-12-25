@@ -48,6 +48,13 @@ export function barrier(): THREE.BufferGeometry {
   return b.geometry();
 }
 
+/** planks nailed across a door, facing +z */
+export function planks(): THREE.BufferGeometry {
+  const b = new Builder(), wood = [b.color('#ffc46b'), b.color('#e8a04a')];
+  for (let k = 0; k < 4; k++) b.box((k % 2) * 0.16 - 0.08, 0.3 + k * 0.58, 0.05 * (k % 2), 2.25, 0.3, 0.1, wood[k % 2], [], 1, true);
+  return b.geometry();
+}
+
 export const sirenPost = (): THREE.Mesh => once('siren', () => {
   const b = new Builder(), k = b.color('#22262e'), o = b.color('#ff5a1f');
   for (const a of [0, 2.1, 4.2]) b.box(Math.sin(a) * 0.6, 0, Math.cos(a) * 0.6, 0.16, 1.6, 0.16, k, [], 0.6);

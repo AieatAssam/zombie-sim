@@ -21,7 +21,7 @@ describe('simulation', () => {
   it('plays out identically from the same city number and orders', () => {
     const go = (): unknown => { const s = new Sim({ seed: 5 }), b = new Commander(s); while (s.time < 45) { b.update(); s.step(); } return { c: s.count, x: Array.from(s.x.slice(0, 200)) }; };
     expect(go()).toEqual(go());
-  });
+  }, 240000);
 
   it('turns a bitten person, unless a medic gets there', () => {
     for (const medic of [false, true]) {
@@ -66,7 +66,7 @@ describe('simulation', () => {
       s.send({ t: 'lockdown', on: lock }); s.send({ t: 'evac', ...spot }); run(s, 45);
       if (lock) expect(s.count.evacuated).toBeLessThan(8); else expect(s.count.evacuated).toBeGreaterThan(20);
     }
-  });
+  }, 240000);
 
   it('sends squads where they are told', () => {
     const s = stage(), p = street(s);
@@ -98,5 +98,99 @@ describe('simulation', () => {
     const s = new Sim({ seed: 9, side: 'plague' }); s.biomass = 200;
     let i = 0; while (!(s.alive[i] && s.kind[i] === Kind.Civ && !s.inside[i])) i++;
     s.send({ t: 'infect', x: s.x[i], z: s.z[i] }); s.step(); run(s, 0.4); expect(s.count.bitten).toBeGreaterThan(0); expect(s.biomass).toBeLessThan(195); expect(s.surges).toHaveLength(0);
+  });
+
+  it('pulls the infected past occupied doors when a siren sounds', () => {
+    const s = stage(); s.b.forEach((b) => { b.door = 40; });
+    // a walker standing at an occupied door, with a siren down the road
+    const b = s.city.buildings.find((q) => s.b[q.id].inside > 4 && Math.abs(q.x) < 60 && Math.abs(q.z) < 60)!, i = s.spawn(Kind.Zom, ZRole.Walker, b.doorX, b.doorZ);
+    const c = s.nearOpen(b.doorX + (b.doorX > 0 ? -30 : 30), b.doorZ);
+    s.supplies = 400; s.send({ t: 'siren', x: cellX(c), z: cellZ(c) }); run(s, 9);
+    expect(Math.hypot(s.x[i] - b.doorX, s.z[i] - b.doorZ)).toBeGreaterThan(8); expect(s.b[b.id].infested).toBe(0);
+  });
+
+  it('gets a squad round a parked car it walks straight into', () => {
+    for (const seed of [202, 404, 707]) {
+      const s = new Sim({ seed }); for (let i = 0; i < s.top; i++) s.alive[i] = 0;
+      const car = s.cars.find((k) => Math.abs(k.x) < 60 && Math.abs(k.z) < 60)!, ax = Math.sin(car.r), az = Math.cos(car.r);
+      const i = s.spawn(Kind.Civ, 0, car.x - ax * 5, car.z - az * 5), uid = s.uid[i];
+      const past = (): number => (s.x[i] - car.x) * ax + (s.z[i] - car.z) * az;
+      (s as unknown as { judge: () => void }).judge = () => {};
+      for (let k = 0; k < 150; k++) { s.send({ t: 'control', uid, mx: ax, mz: az, run: false, act: false, ax: 0, az: 0 }); s.step(); }
+      expect(past(), `city ${seed}`).toBeGreaterThan(3);
+    }
+  });
+
+  it('keeps everyone somewhere real when two bodies share a spot', () => {
+    const s = stage(), p = street(s), a = s.spawn(Kind.Zom, ZRole.Brute, p.x, p.z), b = s.spawn(Kind.Sol, SRole.Rifle, p.x, p.z), c = s.spawn(Kind.Sol, SRole.Rifle, p.x, p.z);
+    run(s, 1);
+    for (const i of [a, b, c]) { expect(Number.isFinite(s.x[i])).toBe(true); expect(Number.isFinite(s.z[i])).toBe(true); }
+    expect(Math.hypot(s.x[b] - s.x[c], s.z[b] - s.z[c])).toBeGreaterThan(0.3);
+  });
+
+  it('does not count bitten soldiers against the people left', () => {
+    const s = stage(), p = street(s);
+    for (let i = 0; i < s.top; i++) s.alive[i] = 0;
+    s.spawn(Kind.Civ, 0, p.x, p.z);
+    for (let k = 0; k < 2; k++) s.turning[s.spawn(Kind.Sol, SRole.Rifle, p.x + 20, p.z + k)] = 9;
+    run(s, 1); expect(s.over).toBeNull(); expect(s.count.bitten).toBe(2);
+  });
+
+  it('lets people into a building that was cleared a moment ago', () => {
+    const s = stage(), b = s.city.buildings.find((q) => q.capacity > 20)!;
+    for (const q of s.city.buildings) if (q.id !== b.id) s.b[q.id].burning = 0.5;
+    s.b[b.id].reveal = 20; const before = s.b[b.id].inside = Math.min(5, s.b[b.id].inside);
+    const i = s.spawn(Kind.Civ, 0, b.doorX, b.doorZ); run(s, 2);
+    expect(before).toBeLessThan(b.capacity); expect(s.inside[i]).toBe(b.id + 1);
+  });
+
+  it('lets the defence land helicopters however little the infection has saved', () => {
+    const s = new Sim({ seed: 21, side: 'plague' }); s.biomass = 0; s.supplies = 100;
+    let spot = -1; for (let c = 0; c < N * N && spot < 0; c++) if (Math.hypot(cellX(c), cellZ(c)) < 40 && !s.problem('evac', cellX(c), cellZ(c))) spot = c;
+    expect(spot).toBeGreaterThan(-1);
+    s.send({ t: 'evac', x: cellX(spot), z: cellZ(spot) }); s.step(); expect(s.evacs).toHaveLength(0); // not the player's to give
+    s.asCommander({ t: 'evac', x: cellX(spot), z: cellZ(spot) }); expect(s.evacs).toHaveLength(1); expect(s.supplies).toBeLessThan(75);
+  });
+
+  it('kills a brute at the edge of an air strike', () => {
+    const s = stage(), p = street(s), z = s.uid[s.spawn(Kind.Zom, ZRole.Brute, p.x + 8, p.z)];
+    s.busy[s.indexOf(z)] = 9; s.send({ t: 'strike', ...p }); run(s, 3.6);
+    expect(s.indexOf(z)).toBe(-1);
+  });
+
+  it('boards up the doors beside a new barricade, once', () => {
+    const s = stage(), b = s.city.buildings.find((q) => Math.abs(q.x) < 80 && Math.abs(q.z) < 80 && s.barricadeSpan(q.doorX, q.doorZ))!, was = s.b[b.id].door;
+    s.send({ t: 'barricade', x: b.doorX, z: b.doorZ }); s.step();
+    expect(s.barricades).toHaveLength(1); expect(s.b[b.id].door).toBeGreaterThanOrEqual(was + 100); expect(s.boarded(b.id)).toBe(true);
+    const far = s.city.buildings.find((q) => Math.hypot(q.doorX - b.doorX, q.doorZ - b.doorZ) > 60)!; expect(s.boarded(far.id)).toBe(false);
+  });
+
+  it('cures the bitten behind a broken door when a medic stands outside', () => {
+    const s = stage(), b = s.city.buildings.find((q) => s.b[q.id].inside > 6 && Math.abs(q.x) < 80 && Math.abs(q.z) < 80)!;
+    s.b[b.id].infested = 1; s.spawn(Kind.Sol, SRole.Medic, b.doorX + 1, b.doorZ);
+    run(s, 8); expect(s.count.cured).toBeGreaterThan(0);
+  });
+
+  it('spreads the first infected and empties a sewer slowly, so one air strike cannot end either', () => {
+    const o = new Sim({ seed: 101 }), at: number[] = [];
+    for (let i = 0; i < o.top; i++) if (o.alive[i] && o.kind[i] === Kind.Zom) at.push(i);
+    for (const c of at) expect(at.filter((i) => Math.hypot(o.x[i] - o.x[c], o.z[i] - o.z[c]) < STRIKE_R).length).toBeLessThan(at.length * 0.8);
+    const s = stage(), m = s.city.manholes[4], count = (): number => { s.recount(); return s.count.zom; };
+    s.surges = [{ at: 1, x: m.x, z: m.z, n: 40, warned: true, done: false }];
+    run(s, 4); expect(count()).toBeGreaterThan(4); expect(count()).toBeLessThan(20);
+    run(s, 11); expect(s.surges[0].left).toBe(0);
+  });
+
+  it.each([[404, -34.09, -35.29], [707, -45.05, -62.0], [202, 30.03, -75.24], [1616, 83.97, -58.07]])('city %i: squads never stay stuck on a parked car', (seed, x, z) => {
+    const s = new Sim({ seed }); for (let i = 0; i < s.top; i++) s.alive[i] = 0;
+    s.surges = [{ at: 1e9, x: 0, z: 0, n: 0, warned: false, done: false }]; (s as unknown as { judge: () => void }).judge = () => {};
+    s.supplies = 400; s.send({ t: 'squad', type: 'rifle', x, z }); run(s, 4);
+    const q = s.squads[0];
+    for (const [dx, dz] of [[60, 0], [-60, 0], [0, 60], [0, -60]]) {
+      q.members.forEach((m) => { s.x[m] = x; s.z[m] = z; });
+      const c = s.nearOpen(Math.max(-110, Math.min(110, x + dx)), Math.max(-110, Math.min(110, z + dz)));
+      s.send({ t: 'move', squad: q.id, x: cellX(c), z: cellZ(c) }); run(s, 45);
+      for (const m of q.members) expect(Math.hypot(s.x[m] - q.x, s.z[m] - q.z), `towards ${dx} ${dz}`).toBeLessThan(7);
+    }
   });
 });

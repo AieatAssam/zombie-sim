@@ -18,15 +18,24 @@ export type ToolId =
   | 'infect' | 'howl' | 'runners' | 'brute' | 'screamer' | 'blackout';
 
 export const COST: Record<ToolId, number> = {
-  rifle: 40, flame: 55, medic: 45, barricade: 15, siren: 15, strike: 60, evac: 30,
-  infect: 20, howl: 10, runners: 25, brute: 40, screamer: 30, blackout: 45,
+  rifle: 40, flame: 55, medic: 30, barricade: 10, siren: 15, strike: 70, evac: 30,
+  infect: 25, howl: 10, runners: 25, brute: 30, screamer: 20, blackout: 35,
 };
 export const STRIKE_R = 11;
 export const MUTATE_R = 10;
 export const BLACKOUT_R = 34;
+export const HEAL_R = 12;
+/** a barricade crew also boards up the doors this close to it */
+export const BOARD_R = 20;
+export const BOARDS = 180;
 export const HOURS_START = 18;
 export const HOURS = 12;
 export const GAME_LENGTH = 420;
+/** seconds a sewer takes to empty */
+const SURGE_TIME = 12;
+/** how many metres closer than it is a siren sounds */
+const SIREN_PULL = 28;
+const HOWL_R = 40;
 
 export type Command =
   | { t: 'squad'; type: SquadType; x: number; z: number }
@@ -39,23 +48,30 @@ export type Command =
 
 export interface Squad { id: number; type: SquadType; x: number; z: number; members: number[]; field: Field; goal: number; arriving: number; size: number; kills: number }
 export interface Barricade { id: number; cells: number[]; hp: number; max: number; x: number; z: number; alongX: boolean; len: number; age: number }
-export interface Siren { id: number; x: number; z: number; t: number }
+export interface Siren { id: number; x: number; z: number; t: number; howl?: boolean }
 export interface Strike { x: number; z: number; t: number }
 export interface Evac { id: number; x: number; z: number; phase: 'coming' | 'loading' | 'away'; t: number; aboard: number; saved: number }
 export interface Flame { x: number; z: number; t: number; b: number }
 export interface BState { hp: number; door: number; inside: number; infested: number; burning: number; gone: boolean; dark: boolean; fuse: number; reveal: number }
 export interface News { t: number; text: string; tone: 'info' | 'bad' | 'good'; x?: number; z?: number }
 export interface Fx { k: string; x: number; z: number; a: number; b: number; h: number }
-export interface Surge { at: number; x: number; z: number; n: number; warned: boolean; done: boolean }
+export interface Surge { at: number; x: number; z: number; n: number; warned: boolean; done: boolean; left?: number }
 export interface Result { won: boolean; reason: 'dawn' | 'contained' | 'fallen'; saved: number; share: number }
 
 const SPEED = { civWalk: 1.7, civRun: 5, civTired: 3.5, sol: 4.4, zom: [2.5, 5.6, 2.2, 3.6] };
 const ZHP = [3, 2, 34, 4];
 const LEVELS: Record<Level, { start: number; surge: number; income: number; bank: number; turn: number; speed: number }> = {
   calm: { start: 6, surge: 0.6, income: 1.3, bank: 150, turn: 1.25, speed: 0.92 },
-  hard: { start: 10, surge: 1, income: 1, bank: 120, turn: 1, speed: 1 },
+  hard: { start: 13, surge: 1.45, income: 0.92, bank: 115, turn: 1, speed: 1 },
   nightmare: { start: 16, surge: 1.5, income: 0.85, bank: 100, turn: 0.75, speed: 1.1 },
 };
+/** when a player runs the infection the levels turn round: calm means a weak defence, nightmare a strong one */
+const PLAGUE_LEVELS: typeof LEVELS = {
+  calm: { start: 12, surge: 0, income: 0.75, bank: 90, turn: 0.85, speed: 1.05 },
+  hard: { start: 6, surge: 0, income: 1.05, bank: 130, turn: 1, speed: 1 },
+  nightmare: { start: 5, surge: 0, income: 1.2, bank: 140, turn: 1.1, speed: 1 },
+};
+const PLAGUE: ReadonlySet<ToolId> = new Set<ToolId>(['infect', 'howl', 'runners', 'brute', 'screamer', 'blackout']);
 const HG = 60; // spatial hash is HG x HG, 4 m cells
 
 export class Sim {
@@ -65,7 +81,7 @@ export class Sim {
   tick = 0;
   supplies: number;
   /** what the infection spends when it is the one playing */
-  biomass = 60;
+  biomass = 80;
   lockdown = false;
   over: Result | null = null;
 
@@ -101,6 +117,10 @@ export class Sim {
   private readonly vx = new Float32Array(MAX);
   private readonly vz = new Float32Array(MAX);
   private readonly target = new Int32Array(MAX);
+  /** where someone last got stuck on a car, and for how long */
+  private readonly pinX = new Float32Array(MAX);
+  private readonly pinZ = new Float32Array(MAX);
+  private readonly pin = new Float32Array(MAX);
   top = 0;
   private free: number[] = [];
   private nextUid = 1;
@@ -120,9 +140,10 @@ export class Sim {
   fx: Fx[] = [];
   history: { civ: number; zom: number }[] = [];
 
-  count = { civ: 0, inside: 0, zom: 0, sol: 0, bitten: 0, evacuated: 0, lost: 0, killed: 0, cured: 0, start: 0, peak: 0 };
+  count = { civ: 0, inside: 0, zom: 0, sol: 0, bitten: 0, bittenCiv: 0, evacuated: 0, lost: 0, killed: 0, cured: 0, start: 0, peak: 0 };
   readonly level: Level;
   readonly side: Side;
+  private readonly rules: (typeof LEVELS)[Level];
   control: Extract<Command, { t: 'control' }> | null = null;
 
   readonly barAt = new Int16Array(N * N);
@@ -149,7 +170,7 @@ export class Sim {
     this.rng = new Rng(opts.seed ^ 0x5bd1e995);
     this.level = opts.level ?? 'hard';
     this.side = opts.side ?? 'command';
-    const L = LEVELS[this.level];
+    const L = this.rules = (this.side === 'plague' ? PLAGUE_LEVELS : LEVELS)[this.level];
     this.supplies = L.bank;
     this.b = this.city.buildings.map((b) => ({ hp: 100, door: this.doorMax(b.kind), inside: 0, infested: 0, burning: 0, gone: false, dark: false, fuse: 0, reveal: 0 }));
     for (const p of this.city.props) {
@@ -170,6 +191,9 @@ export class Sim {
     this.recount();
     this.count.start = this.count.civ;
   }
+
+  /** true when the door is stronger than it was built */
+  boarded(id: number): boolean { return this.b[id].door > this.doorMax(this.city.buildings[id].kind) + BOARDS * 0.3; }
 
   private doorMax(kind: string): number { return kind === 'police' ? 160 : kind === 'hospital' ? 110 : kind === 'warehouse' ? 90 : kind === 'shop' ? 40 : 60; }
 
@@ -192,7 +216,7 @@ export class Sim {
     this.turning[i] = this.fear[i] = this.cool[i] = this.busy[i] = this.flash[i] = 0;
     this.safe[i] = 0;
     this.breath[i] = this.rng.range(5, 10); this.inside[i] = 0; this.squad[i] = 0; this.kills[i] = 0;
-    this.look[i] = this.rng.int(0, 65535); this.vx[i] = this.vz[i] = 0; this.speed[i] = 0; this.pose[i] = 0; this.target[i] = -1;
+    this.look[i] = this.rng.int(0, 65535); this.vx[i] = this.vz[i] = 0; this.speed[i] = 0; this.pose[i] = 0; this.target[i] = -1; this.pin[i] = 0;
     this.goalX[i] = x; this.goalZ[i] = z;
     return i;
   }
@@ -239,8 +263,11 @@ export class Sim {
     let c = this.openCell();
     for (let t = 0; t < 60; t++) { c = this.openCell(); const d = Math.hypot(cellX(c), cellZ(c)); if (d > 55 && d < 95) break; }
     const x = cellX(c), z = cellZ(c);
+    // a few at each of several corners, so that no single air strike ends it
+    let gx = x, gz = z;
     for (let k = 0; k < n; k++) {
-      const p = this.nearOpen(x + this.rng.range(-5, 5), z + this.rng.range(-5, 5));
+      if (k % 4 === 0 && k) { const a = this.rng.range(0, 6.28), d = this.rng.range(22, 38); gx = Math.max(12 - HALF, Math.min(HALF - 12, x + Math.cos(a) * d)); gz = Math.max(12 - HALF, Math.min(HALF - 12, z + Math.sin(a) * d)); }
+      const p = this.nearOpen(gx + this.rng.range(-4, 4), gz + this.rng.range(-4, 4));
       const i = this.spawn(Kind.Zom, k === 1 ? ZRole.Runner : ZRole.Walker, cellX(p), cellZ(p));
       this.pose[i] = Pose.Rise; this.busy[i] = 1.5;
     }
@@ -300,7 +327,7 @@ export class Sim {
     for (let c = 0; c < N * N; c++) {
       const x = c % N, z = (c / N) | 0;
       const wall = solid[c] > 0 || ground[c] === G.Water || x < 1 || z < 1 || x >= N - 1 || z >= N - 1;
-      const slow = this.carAt[c] ? 2.5 : 0;
+      const slow = this.carAt[c] ? 9 : 0; // dear enough to walk round a parked car where there is room
       this.costH[c] = wall ? FAR : C + slow;
       this.costZ[c] = wall ? FAR : C + slow + (this.barAt[c] ? 26 : 0);
       this.costS[c] = this.costH[c];
@@ -368,8 +395,7 @@ export class Sim {
   private bite(i: number, by: number): void {
     if (this.kind[i] === Kind.Sol && --this.hp[i] > 0) { this.flash[i] = 0.25; this.emit('blood', this.x[i], this.z[i], 0.5); return; }
     if (this.turning[i] > 0 || this.safe[i] > this.time) return;
-    const L = LEVELS[this.level];
-    this.turning[i] = this.rng.range(7, 13) * L.turn;
+    this.turning[i] = this.rng.range(7, 13) * this.rules.turn;
     this.fear[i] = 12; this.flash[i] = 0.3;
     if (by >= 0) { this.kills[by]++; this.busy[by] = this.role[by] === ZRole.Brute ? 0.4 : 1.1; }
     this.biomass += 3;
@@ -414,7 +440,7 @@ export class Sim {
     this.near(x, z, r, (i) => hit.push(i));
     for (const i of hit) {
       const dx = this.x[i] - x, dz = this.z[i] - z, d = Math.hypot(dx, dz) + 0.01;
-      if (this.kind[i] === Kind.Zom) this.hurtZombie(i, power * (1.3 - d / r) * 30, -1, dx / d, dz / d);
+      if (this.kind[i] === Kind.Zom) this.hurtZombie(i, power >= 1 ? 99 : power * (1.3 - d / r) * 30, -1, dx / d, dz / d);
       else if (d < r * 0.85) this.killHuman(i, dx / d, dz / d);
     }
     for (const b of this.city.buildings) {
@@ -485,9 +511,10 @@ export class Sim {
 
   /** null when the order is fine, otherwise the reason in plain words */
   problem(tool: ToolId, x: number, z: number): string | null {
-    const purse = this.side === 'plague' ? this.biomass : this.supplies;
-    if (purse < this.price(tool)) return `Needs ${this.price(tool)} ${this.side === 'plague' ? 'biomass' : 'supplies'}`;
-    if (Math.abs(x) > HALF - 3 || Math.abs(z) > HALF - 3) return 'Outside the city';
+    // each side has its own purse, whoever is asking: the computer commander also checks its orders here
+    const plague = PLAGUE.has(tool);
+    if ((plague ? this.biomass : this.supplies) < this.price(tool)) return `Needs ${this.price(tool)} ${plague ? 'biomass' : 'supplies'}`;
+    if (!(Math.abs(x) <= HALF - 3 && Math.abs(z) <= HALF - 3)) return 'Outside the city';
     if (tool === 'barricade' && !this.barricadeSpan(x, z)) return 'Too wide to block here';
     if (tool === 'evac') {
       if (this.evacs.length >= 2) return 'Only two landing zones at once';
@@ -502,8 +529,10 @@ export class Sim {
     return null;
   }
 
-  private obey(c: Command): void {
+  private obey(c: Command, boss = false): void {
     if (this.over) return;
+    // a player can only use their own side's tools
+    if (!boss && PLAGUE.has((c.t === 'squad' ? c.type : c.t) as ToolId) !== (this.side === 'plague') && (c.t === 'squad' || c.t in COST)) return;
     switch (c.t) {
       case 'lockdown': if (this.lockdown !== c.on) { this.lockdown = c.on; this.say(c.on ? 'Lockdown. Doors are being braced.' : 'Lockdown lifted. People are moving again.', 'info'); } return;
       case 'removeEvac': this.evacs = this.evacs.filter((e) => e.id !== c.id); return;
@@ -511,7 +540,7 @@ export class Sim {
       case 'release': this.control = null; return;
       case 'move': {
         const s = this.squads.find((q) => q.id === c.squad);
-        if (s) this.orderSquad(s, c.x, c.z);
+        if (s && Number.isFinite(c.x) && Number.isFinite(c.z)) this.orderSquad(s, c.x, c.z);
         return;
       }
       case 'squad': if (this.problem(c.type, c.x, c.z)) return; this.pay(c.type); this.dropSquad(c.type, c.x, c.z); return;
@@ -527,9 +556,10 @@ export class Sim {
       for (const cell of span.cells) { this.barAt[cell] = id; sx += cellX(cell); sz += cellZ(cell); }
       const n = span.cells.length;
       this.barricades.push({ id, cells: span.cells, hp: 800, max: 800, x: sx / n, z: sz / n, alongX: span.alongX, len: n * C, age: 0 });
+      for (const b of this.city.buildings) if (Math.hypot(b.doorX - sx / n, b.doorZ - sz / n) < BOARD_R && !this.b[b.id].infested) this.b[b.id].door = Math.max(this.b[b.id].door, this.doorMax(b.kind) + BOARDS);
       this.refreshCost();
       this.emit('build', sx / n, sz / n, n * C, span.alongX ? 1 : 0);
-    } else if (c.t === 'siren' || c.t === 'howl') this.sirens.push({ id: this.nextId++, x, z, t: 22 });
+    } else if (c.t === 'siren' || c.t === 'howl') this.sirens.push({ id: this.nextId++, x, z, t: 22, howl: c.t === 'howl' });
     else if (c.t === 'strike') { this.strikes.push({ x, z, t: 3.2 }); this.emit('strike', x, z); }
     else if (c.t === 'evac') { this.evacs.push({ id: this.nextId++, x, z, phase: 'coming', t: 7, aboard: 0, saved: 0 }); this.say('Landing zone set. People nearby will make for it.', 'info', x, z); }
     else if (c.t === 'infect') { const i = this.nearest(x, z, 7, 1, (k) => this.kind[k] === Kind.Civ && !this.turning[k]); if (i >= 0) { this.bite(i, -1); this.turning[i] = 4; } }
@@ -537,7 +567,7 @@ export class Sim {
       for (const b of this.city.buildings) if (Math.hypot(b.x - x, b.z - z) < BLACKOUT_R) this.b[b.id].dark = true;
       this.emit('blackout', x, z, BLACKOUT_R);
     } else {
-      const want = c.t === 'runners' ? 6 : 1, role = c.t === 'runners' ? ZRole.Runner : c.t === 'brute' ? ZRole.Brute : ZRole.Screamer;
+      const want = c.t === 'runners' ? 8 : 1, role = c.t === 'runners' ? ZRole.Runner : c.t === 'brute' ? ZRole.Brute : ZRole.Screamer;
       for (let k = 0; k < want; k++) {
         const i = this.nearest(x, z, MUTATE_R, 2, (q) => this.kind[q] === Kind.Zom && this.role[q] === 0);
         if (i < 0) break;
@@ -546,15 +576,9 @@ export class Sim {
     }
   }
 
-  private pay(tool: ToolId): void { if (this.side === 'plague' && COST[tool] !== undefined && !this.commanderActing) this.biomass -= COST[tool]; else this.supplies -= this.price(tool); }
-  private commanderActing = false;
-  /** the computer commander spends supplies even when the player is the infection */
-  asCommander(c: Command): void {
-    const side = this.side;
-    (this as { side: Side }).side = 'command'; this.commanderActing = true;
-    this.obey(c);
-    (this as { side: Side }).side = side; this.commanderActing = false;
-  }
+  private pay(tool: ToolId): void { if (PLAGUE.has(tool)) this.biomass -= COST[tool]; else this.supplies -= this.price(tool); }
+  /** orders from the computer commander, which spends supplies even when the player is the infection */
+  asCommander(c: Command): void { this.obey(c, true); }
 
   private dropSquad(type: SquadType, x: number, z: number): void {
     const c = this.nearOpen(x, z);
@@ -574,9 +598,9 @@ export class Sim {
     if (this.over) return;
     this.tick++;
     this.time += DT;
-    const L = LEVELS[this.level];
+    const L = this.rules;
     this.supplies = Math.min(400, this.supplies + DT * L.income * (this.lockdown ? 0.65 : 1.05));
-    this.biomass = Math.min(400, this.biomass + DT * 0.7);
+    this.biomass = Math.min(400, this.biomass + DT);
     this.px.set(this.x); this.pz.set(this.z); this.pface.set(this.face);
     this.fields();
     this.hash();
@@ -613,7 +637,7 @@ export class Sim {
       this.evacField.begin();
       for (const e of this.evacs) {
         this.evacField.seed(this.nearOpen(e.x, e.z), 0);
-        this.near(e.x, e.z, 14, () => this.waiting++, 1);
+        this.near(e.x, e.z, 14, (i) => { if (this.kind[i] === Kind.Civ) this.waiting++; }, 1);
       }
       this.evacField.run(this.costH, 300);
     }
@@ -638,7 +662,7 @@ export class Sim {
       if (!s.gone && s.inside > 0) this.prey.seed(b.door, (this.lockdown ? 30 : 22) - Math.min(10, s.inside * 0.3));
     }
     for (const n of this.noises) this.prey.seed(n.cell, 30 - n.loud);
-    for (const s of this.sirens) this.prey.seed(this.nearOpen(s.x, s.z), -45);
+    for (const s of this.sirens) this.prey.seed(this.nearOpen(s.x, s.z), -SIREN_PULL);
     this.prey.run(this.costZ, 95);
     for (let c = 0; c < dg.length; c++) this.costH[c] = this.costS[c] >= FAR ? FAR : this.costS[c] + dg[c];
     for (const f of this.flames) { const c = cellOf(f.x, f.z); if (this.costH[c] < FAR) this.costH[c] += 60; }
@@ -686,13 +710,16 @@ export class Sim {
       if (!s.done && t > s.at) {
         s.done = true;
         this.emit('surge', s.x, s.z);
-        for (let k = 0; k < s.n; k++) {
-          const c = this.nearOpen(s.x + this.rng.range(-5, 5), s.z + this.rng.range(-5, 5));
-          const r = this.rng.next();
-          const i = this.spawn(Kind.Zom, k === 0 && s.n > 18 ? ZRole.Brute : k === 1 ? ZRole.Screamer : r < 0.25 ? ZRole.Runner : ZRole.Walker, cellX(c), cellZ(c));
-          if (i >= 0) { this.pose[i] = Pose.Rise; this.busy[i] = this.rng.range(0.8, 2.5); }
-        }
-        this.say(`${s.n} infected have broken out of the sewers.`, 'bad', s.x, s.z);
+        s.left = s.n;
+        this.say(`${s.n} infected are breaking out of the sewers.`, 'bad', s.x, s.z);
+      }
+      // they climb out one after another, so an air strike on the spot cannot catch them all
+      while (s.left && s.n - s.left <= ((t - s.at) / SURGE_TIME) * s.n) {
+        const k = s.n - s.left--;
+        const c = this.nearOpen(s.x + this.rng.range(-5, 5), s.z + this.rng.range(-5, 5));
+        const r = this.rng.next();
+        const i = this.spawn(Kind.Zom, k === 0 && s.n > 18 ? ZRole.Brute : k === 1 ? ZRole.Screamer : r < 0.25 ? ZRole.Runner : ZRole.Walker, cellX(c), cellZ(c));
+        if (i >= 0) { this.pose[i] = Pose.Rise; this.busy[i] = this.rng.range(0.8, 2); }
       }
     }
 
@@ -755,6 +782,7 @@ export class Sim {
       if (s.burning > 2 && this.rng.chance(0.3)) { this.leave(i, 8); continue; }
       if (s.infested > 0) {
         if (this.turning[i]) continue;
+        if (this.safe[i] > this.time) { if (this.rng.chance(0.2)) this.leave(i, 12); continue; } // cured in time, so get out
         const roll = this.rng.next();
         if (roll < Math.min(0.5, (s.infested / (s.inside + 1)) * 0.5)) { this.turning[i] = this.rng.range(2, 5); this.biomass += 3; }
         else if (roll > 0.88) this.leave(i, 12);
@@ -793,8 +821,14 @@ export class Sim {
     const c = cellOf(this.x[i], this.z[i]);
     const n = f.next(c, cost);
     if (n === c) return c;
-    // look one step further for smoother lines
+    // look one step further for smoother lines, but keep to the cells beside a parked car: the short cut runs into it
     const m = f.next(n, cost);
+    const dx = (n % N) - (c % N), dz = ((n / N) | 0) - ((c / N) | 0);
+    if (this.carAt[m] || this.carAt[c + dx] || this.carAt[c + dz * N]) {
+      const side = dx && dz && !this.carAt[n] ? (this.carAt[c + dx] ? c + dz * N : this.carAt[c + dz * N] ? c + dx : n) : n;
+      this.wish(i, cellX(side), cellZ(side), sp);
+      return n;
+    }
     this.wish(i, (cellX(n) + cellX(m)) / 2, (cellZ(n) + cellZ(m)) / 2, sp);
     return n;
   }
@@ -854,11 +888,11 @@ export class Sim {
       this.follow(i, this.evacField, scared ? sp : 2.9, this.costH);
       if (!scared) this.pose[i] = Pose.Run;
     } else if ((scared || this.lockdown || this.time > 22) && door < FAR) {
-      if (door < 3) { this.home(i, c); return; }
-      this.follow(i, this.shelter, scared ? sp : 2.6, this.costH);
+      // a door that was broken into lately counts as far away, so also go in on reaching the end of the trail
+      if (door < 3 || this.follow(i, this.shelter, scared ? sp : 2.6, this.costH) === c) { this.home(i, c); return; }
     } else this.wander(i, sp);
     const t = this.target[i];
-    if (scared && t >= 0 && this.alive[t]) {
+    if (scared && t >= 0 && this.alive[t] && this.kind[t] === Kind.Zom) {
       const dx = this.x[i] - this.x[t], dz = this.z[i] - this.z[t], d = Math.hypot(dx, dz) + 0.01;
       if (d < 6) { this.vx[i] += (dx / d) * sp * 0.9; this.vz[i] += (dz / d) * sp * 0.9; }
     }
@@ -890,7 +924,9 @@ export class Sim {
     if (this.busy[i] > 0) { this.busy[i] -= DT; if (this.pose[i] !== Pose.Rise) this.pose[i] = Pose.Attack; return; }
     if (this.cool[i] > 0) this.cool[i] -= DT;
     const role = this.role[i];
-    const sp = SPEED.zom[role] * (1 + this.night * 0.18) * LEVELS[this.level].speed * (0.88 + (this.look[i] & 63) / 260);
+    // a howl also drives on whoever hears it close by
+    const driven = this.sirens.some((q) => q.howl && Math.abs(q.x - this.x[i]) < HOWL_R && Math.abs(q.z - this.z[i]) < HOWL_R) ? 1.45 : 1;
+    const sp = driven * SPEED.zom[role] * (1 + this.night * 0.18) * this.rules.speed * (0.88 + (this.look[i] & 63) / 260);
     const steered = this.steered(i);
     if ((this.tick + i) % 5 === 0 || steered) {
       const t = this.nearest(this.x[i], this.z[i], steered ? 2.2 : 13, 1, (k) => this.kind[k] !== Kind.Zom && !this.turning[k] && this.safe[k] < this.time);
@@ -898,7 +934,7 @@ export class Sim {
     }
     const t = this.target[i];
     if (t >= 0 && this.alive[t] && this.kind[t] !== Kind.Zom && !this.inside[t] && !this.turning[t]) {
-      const d = Math.hypot(this.x[t] - this.x[i], this.z[t] - this.z[i]);
+      const d = Math.hypot(this.x[t] - this.x[i], this.z[t] - this.z[i]) + 0.001;
       if (role === ZRole.Screamer && !steered && this.cool[i] <= 0) { this.scream(i); return; }
       if (d < 1.35 && this.cool[i] <= 0) { this.cool[i] = 0.9; this.pose[i] = Pose.Attack; this.face[i] = Math.atan2(this.x[t] - this.x[i], this.z[t] - this.z[i]); this.bite(t, i); return; }
       if (steered) return;
@@ -924,7 +960,8 @@ export class Sim {
     if (want < smell) {
       const n = this.prey.next(c, this.costZ);
       if (this.barAt[n] && !this.barAt[c]) { this.smash(i, n); this.wish(i, cellX(n), cellZ(n), 0.4); return; }
-      if (n === c || want < 26) { if (this.batter(i, c, 1)) return; }
+      // a siren pulls them past the doors on the way
+      if (n === c || (want < 26 && !(this.sirens.length && want < 5))) { if (this.batter(i, c, 1)) return; }
       if (n !== c) this.follow(i, this.prey, sp, this.costZ); else this.wander(i, sp * 0.5);
     } else {
       this.wander(i, sp * 0.5);
@@ -936,7 +973,7 @@ export class Sim {
   private scream(i: number): void {
     this.cool[i] = 9; this.busy[i] = 1.4; this.pose[i] = Pose.Attack;
     this.noise(this.x[i], this.z[i], 60, 5); this.emit('shriek', this.x[i], this.z[i]);
-    this.near(this.x[i], this.z[i], 14, (k) => { if (this.kind[k] === Kind.Civ) this.fear[k] = 8; });
+    this.near(this.x[i], this.z[i], 14, (k) => { if (this.kind[k] === Kind.Civ) this.fear[k] = 8; else if (this.kind[k] === Kind.Sol) this.cool[k] = Math.max(this.cool[k], 2); }); // soldiers cover their ears
   }
   private smash(i: number, c: number): void {
     const bar = this.barricades.find((b) => b.id === this.barAt[c]);
@@ -1006,7 +1043,7 @@ export class Sim {
     const foe = t >= 0 && this.alive[t] && this.kind[t] === Kind.Zom;
     let gap = 99;
     if (foe) {
-      const dx = this.x[t] - this.x[i], dz = this.z[t] - this.z[i]; gap = Math.hypot(dx, dz);
+      const dx = this.x[t] - this.x[i], dz = this.z[t] - this.z[i]; gap = Math.hypot(dx, dz) + 0.001;
       if (gap < 4.2 && role !== SRole.Flame) { this.vx[i] -= (dx / gap) * SPEED.sol * 0.75; this.vz[i] -= (dz / gap) * SPEED.sol * 0.75; }
       if (this.cool[i] <= 0) this.fire(i, t, role, 1, this.x[t], this.z[t]);
     }
@@ -1024,7 +1061,7 @@ export class Sim {
     } else if (!foe) {
       // police walk towards trouble on their own
       const c = cellOf(this.x[i], this.z[i]);
-      const n = (this.tick + i) % 30 === 0 ? this.nearest(this.x[i], this.z[i], 40, 2, (k) => this.kind[k] === Kind.Zom) : -1;
+      const n = (this.tick + i) % 30 === 0 ? this.nearest(this.x[i], this.z[i], 40, 2, (k) => this.kind[k] === Kind.Zom && this.clear(this.x[i], this.z[i], this.x[k], this.z[k])) : -1;
       if (n >= 0) { this.goalX[i] = this.x[n]; this.goalZ[i] = this.z[n]; }
       if (this.passable(c)) this.wander(i, 1.8);
       this.pose[i] = Pose.Walk;
@@ -1047,7 +1084,7 @@ export class Sim {
     }
     this.cool[i] = (role === SRole.Rifle ? 0.78 : 0.95) * this.rng.range(0.85, 1.2) / (skill > 1 ? 1.8 : 1);
     const dark = this.night > 0.5 && this.darkAt(ax, az);
-    const hit = t >= 0 && this.rng.chance(skill > 1 ? 0.95 : (0.8 - d * 0.014) * (dark ? 0.6 : 1));
+    const hit = t >= 0 && this.rng.chance(skill > 1 ? 0.95 : (0.8 - d * 0.014) * (dark ? 0.45 : 1));
     const miss = hit ? 0 : this.rng.range(-0.08, 0.08);
     this.emit('shot', this.x[i], this.z[i], hit || t < 0 ? ax : ax + dz * miss * 3, hit || t < 0 ? az : az - dx * miss * 3, role);
     if (hit) this.hurtZombie(t, role === SRole.Rifle ? 1.15 : 0.9, i, dx / d, dz / d);
@@ -1059,11 +1096,24 @@ export class Sim {
   }
 
   private heal(i: number): void {
-    const p = this.nearest(this.x[i], this.z[i], 9, 1, (k) => this.kind[k] !== Kind.Zom && (this.turning[k] > 0 || (this.kind[k] === Kind.Sol && this.hp[k] < 3)));
-    if (p < 0 || this.cool[i] > 0.4) return;
-    this.cool[i] = 1.1;
+    const p = this.nearest(this.x[i], this.z[i], HEAL_R, 1, (k) => this.kind[k] !== Kind.Zom && (this.turning[k] > 0 || (this.kind[k] === Kind.Sol && this.hp[k] < 3)));
+    if (this.cool[i] > 0.4) return;
+    if (p < 0) { this.houseCall(i); return; }
+    this.cool[i] = 0.9;
     if (this.turning[p] > 0) { this.turning[p] = 0; this.safe[p] = this.time + 10; this.count.cured++; this.fear[p] = 3; if (this.kind[p] === Kind.Sol) this.hp[p] = 2; } else this.hp[p]++;
     this.emit('heal', this.x[p], this.z[p], this.x[i], this.z[i]);
+  }
+
+  /** with no one to treat outside, reach the bitten behind a broken door */
+  private houseCall(i: number): void {
+    for (const b of this.city.buildings) {
+      if (!this.b[b.id].infested || !this.b[b.id].inside || Math.hypot(b.doorX - this.x[i], b.doorZ - this.z[i]) > HEAL_R) continue;
+      for (let k = 0; k < this.top; k++) if (this.alive[k] && this.inside[k] === b.id + 1 && this.turning[k] > 0) {
+        this.cool[i] = 0.9; this.turning[k] = 0; this.safe[k] = this.time + 10; this.count.cured++;
+        this.emit('heal', b.doorX, b.doorZ, this.x[i], this.z[i]);
+        return;
+      }
+    }
   }
 
   private move(i: number): void {
@@ -1077,7 +1127,8 @@ export class Sim {
       for (let pass = 0; pass < 2; pass++) for (let k = (pass ? this.headZ : this.headH)[hz * HG + hx]; k >= 0; k = this.link[k]) {
         if (k === i || !this.alive[k] || this.inside[k]) continue;
         const dx = this.x[i] - this.x[k], dz = this.z[i] - this.z[k], d2 = dx * dx + dz * dz;
-        if (d2 >= r * r || d2 < 1e-6) continue;
+        if (d2 >= r * r) continue;
+        if (d2 < 1e-4) { const a = i * 2.4; sx += Math.sin(a); sz += Math.cos(a); continue; } // dropped on the same spot
         const d = Math.sqrt(d2), push = (r - d) / r;
         sx += (dx / d) * push; sz += (dz / d) * push;
       }
@@ -1090,7 +1141,15 @@ export class Sim {
       const ax = Math.sin(k.r), az = Math.cos(k.r);
       const along = Math.max(-1.2, Math.min(1.2, (this.x[i] - k.x) * ax + (this.z[i] - k.z) * az));
       const dx = this.x[i] - k.x - ax * along, dz = this.z[i] - k.z - az * along, d = Math.hypot(dx, dz) + 0.01;
-      if (d < 1.25) { vx += (dx / d) * (1.25 - d) * 9; vz += (dz / d) * (1.25 - d) * 9; }
+      if (Math.hypot(this.x[i] - this.pinX[i], this.z[i] - this.pinZ[i]) > 1.6) { this.pinX[i] = this.x[i]; this.pinZ[i] = this.z[i]; this.pin[i] = 0; }
+      const ox = dx / d, oz = dz / d, into = -(this.vx[i] * ox + this.vz[i] * oz);
+      if (into > 0) this.pin[i] += DT;
+      // hemmed in between a car and a wall: squeeze over the bonnet
+      if (d < 1.25 && this.pin[i] < 2) {
+        // slide round the nearer end instead of leaning on it for ever
+        if (into > 0) { const side = (Math.abs(along) < 1.2 ? (ax * oz - az * ox) * along : this.vx[i] * oz - this.vz[i] * ox) >= 0 ? 1 : -1; vx += (ox + oz * side) * into; vz += (oz - ox * side) * into; }
+        vx += ox * (1.25 - d) * 9; vz += oz * (1.25 - d) * 9;
+      }
     }
     if (rising && this.busy[i] <= 0) this.pose[i] = Pose.Walk;
     const nx = this.x[i] + vx * DT, nz = this.z[i] + vz * DT;
@@ -1111,11 +1170,11 @@ export class Sim {
 
   recount(): void {
     const n = this.count;
-    n.civ = n.inside = n.zom = n.sol = n.bitten = 0;
+    n.civ = n.inside = n.zom = n.sol = n.bitten = n.bittenCiv = 0;
     for (let i = 0; i < this.top; i++) {
       if (!this.alive[i]) continue;
       if (this.kind[i] === Kind.Zom) n.zom++;
-      else { if (this.kind[i] === Kind.Civ) { n.civ++; if (this.inside[i]) n.inside++; } else n.sol++; if (this.turning[i] > 0) n.bitten++; }
+      else { if (this.kind[i] === Kind.Civ) { n.civ++; if (this.inside[i]) n.inside++; if (this.turning[i] > 0) n.bittenCiv++; } else n.sol++; if (this.turning[i] > 0) n.bitten++; }
     }
     for (const s of this.b) n.zom += s.infested;
     n.peak = Math.max(n.peak, n.zom);
@@ -1123,7 +1182,7 @@ export class Sim {
 
   private judge(): void {
     const n = this.count;
-    const well = n.civ - Math.min(n.civ, n.bitten);
+    const well = n.civ - n.bittenCiv;
     const done = (city: boolean, reason: Result['reason']): void => {
       const won = this.side === 'plague' ? !city : city;
       const saved = n.evacuated + (reason === 'fallen' ? 0 : well);
@@ -1133,7 +1192,7 @@ export class Sim {
     if (well === 0) return done(n.evacuated > n.start * 0.5, 'fallen');
     if (this.time >= GAME_LENGTH) return done((n.evacuated + well) / n.start >= 0.5, 'dawn');
     if (this.side === 'plague' && (n.zom > 0 || this.biomass >= COST.infect)) return;
-    if (n.zom === 0 && n.bitten === 0 && this.surges.every((s) => s.done) && this.drops.length === 0) done((n.evacuated + well) / n.start >= 0.5, 'contained');
+    if (n.zom === 0 && n.bitten === 0 && this.surges.every((s) => s.done && !s.left) && this.drops.length === 0) done((n.evacuated + well) / n.start >= 0.5, 'contained');
   }
 
   indexOf(uid: number): number { for (let i = 0; i < this.top; i++) if (this.alive[i] && this.uid[i] === uid) return i; return -1; }

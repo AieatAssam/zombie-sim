@@ -434,7 +434,7 @@ function sync(now = false): void {
   if (!playing || (!now && t - lastSync < 120)) return;
   lastSync = t;
   const n = sim.count, total = n.start;
-  $('#n-safe').textContent = String(n.evacuated); $('#n-civ').textContent = String(n.civ); $('#n-zom').textContent = String(n.zom);
+  $('#n-safe').textContent = String(n.evacuated); $('#n-civ').textContent = String(sim.over ? n.civ - n.bittenCiv : n.civ); $('#n-zom').textContent = String(n.zom);
   const w = (s: string, v: number): void => { $(`#bar .${s}`).style.width = `${(Math.max(0, v) / total) * 100}%`; };
   const zom = Math.min(n.zom, total - n.evacuated - n.civ); w('safe', n.evacuated); w('civ', n.civ); w('zom', zom); w('lost', total - n.evacuated - n.civ - zom);
   $('#tally').classList.toggle('bad', n.zom > n.civ);
