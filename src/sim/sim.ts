@@ -68,8 +68,8 @@ const LEVELS: Record<Level, { start: number; surge: number; income: number; bank
 /** when a player runs the infection the levels turn round: calm means a weak defence, nightmare a strong one */
 const PLAGUE_LEVELS: typeof LEVELS = {
   calm: { start: 12, surge: 0, income: 0.75, bank: 90, turn: 0.85, speed: 1.05 },
-  hard: { start: 8, surge: 0, income: 1, bank: 120, turn: 1, speed: 1 },
-  nightmare: { start: 6, surge: 0, income: 1.1, bank: 140, turn: 1.1, speed: 1 },
+  hard: { start: 6, surge: 0, income: 1.05, bank: 130, turn: 1, speed: 1 },
+  nightmare: { start: 5, surge: 0, income: 1.2, bank: 140, turn: 1.1, speed: 1 },
 };
 const PLAGUE: ReadonlySet<ToolId> = new Set<ToolId>(['infect', 'howl', 'runners', 'brute', 'screamer', 'blackout']);
 const HG = 60; // spatial hash is HG x HG, 4 m cells
