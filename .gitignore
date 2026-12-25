@@ -1,6 +1,6 @@
 node_modules
 dist
 coverage
+preview.log
 screenshot*
-!screenshot-v7.png
-!screenshot-v8.png
+!screenshot-v9.png
