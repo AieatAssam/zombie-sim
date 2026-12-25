@@ -76,7 +76,7 @@ npm run dev            # http://localhost:5173
 npm test               # rules, without a browser
 npm run build && npm run preview
 npm run test:browser   # needs the preview running
-npm run balance -- 5 hard   # plays whole nights and shows what each command is worth
+npm run balance -- 12 hard  # plays whole nights and shows what each command is worth
 ```
 
 Add `?q=low`, `?q=mid` or `?q=high` to the address to fix the graphics level. Otherwise the game picks one and lowers the resolution when frames run slow.
