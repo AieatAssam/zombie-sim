@@ -44,14 +44,14 @@ Each squad already in the city makes the next one 8 dearer. Supplies arrive stea
 |---|---|---|
 | Move the map | Drag, `WASD` or arrows | Drag |
 | Zoom | Wheel, `+` `-` | Pinch |
-| Turn and tilt | Right drag, `Q` `E` | Twist |
+| Turn and tilt | Right drag, `Q` `E` | Twist to turn, slide two fingers up or down to tilt |
 | Use a command | `1` to `7`, then click. Hold `Shift` to place several | Tap the sign, tap the city, then Place here |
-| Send a squad | Click it, then click the city. `Tab` cycles | Tap it, then tap the city |
+| Send a squad | Click it, then click the city. `Tab` and `Shift+Tab` cycle, `Esc` lets go | Tap it, then tap the city |
 | Take control of anyone | Click them, then `F` | Tap them, then Take control |
-| While in control | `WASD`, mouse to aim, hold click to act, `Shift` to walk, `Esc` to let go | Stick and buttons |
+| While in control | `WASD`, mouse to aim, hold click to act, `Shift` to walk, `Q` `E` or right drag to turn the view, `Esc` to let go | Stick and buttons |
 | Lockdown, pause, speed, sound | `L`, `Space`, `,` `.`, `M` | Buttons |
 
-You can give orders while paused.
+You can give orders while paused. A warning at the edge of the screen takes you there when pressed; a number on it means several in one place.
 
 ## Who is out there
 
