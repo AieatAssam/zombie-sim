@@ -39,7 +39,7 @@ export class PlagueBot {
     // bring everyone to the landing zone, or to the fullest building close to the horde
     if (horde > 18) {
       const full = s.city.buildings.filter((b) => s.b[b.id].inside > 4 && Math.hypot(b.x - big.x, b.z - big.z) < 70).sort((a, b) => s.b[b.id].inside - s.b[a.id].inside)[0];
-      this.use('howl', zone ?? (full && { x: full.doorX, z: full.doorZ }) ?? crowds[0], 24);
+      this.use('howl', horde > 60 && zone ? zone : full ? { x: full.doorX, z: full.doorZ } : zone ?? crowds[0], 24);
     }
   }
 

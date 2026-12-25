@@ -170,4 +170,14 @@ describe('simulation', () => {
     s.b[b.id].infested = 1; s.spawn(Kind.Sol, SRole.Medic, b.doorX + 1, b.doorZ);
     run(s, 8); expect(s.count.cured).toBeGreaterThan(0);
   });
+
+  it('spreads the first infected and empties a sewer slowly, so one air strike cannot end either', () => {
+    const o = new Sim({ seed: 101 }), at: number[] = [];
+    for (let i = 0; i < o.top; i++) if (o.alive[i] && o.kind[i] === Kind.Zom) at.push(i);
+    for (const c of at) expect(at.filter((i) => Math.hypot(o.x[i] - o.x[c], o.z[i] - o.z[c]) < STRIKE_R).length).toBeLessThan(at.length * 0.8);
+    const s = stage(), m = s.city.manholes[4], count = (): number => { s.recount(); return s.count.zom; };
+    s.surges = [{ at: 1, x: m.x, z: m.z, n: 40, warned: true, done: false }];
+    run(s, 4); expect(count()).toBeGreaterThan(4); expect(count()).toBeLessThan(20);
+    run(s, 11); expect(s.surges[0].left).toBe(0);
+  });
 });

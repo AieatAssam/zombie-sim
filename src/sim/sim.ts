@@ -19,7 +19,7 @@ export type ToolId =
 
 export const COST: Record<ToolId, number> = {
   rifle: 40, flame: 55, medic: 30, barricade: 10, siren: 15, strike: 70, evac: 30,
-  infect: 20, howl: 10, runners: 25, brute: 40, screamer: 30, blackout: 45,
+  infect: 25, howl: 10, runners: 25, brute: 30, screamer: 20, blackout: 35,
 };
 export const STRIKE_R = 11;
 export const MUTATE_R = 10;
@@ -35,6 +35,7 @@ export const GAME_LENGTH = 420;
 const SURGE_TIME = 12;
 /** how many metres closer than it is a siren sounds */
 const SIREN_PULL = 28;
+const HOWL_R = 40;
 
 export type Command =
   | { t: 'squad'; type: SquadType; x: number; z: number }
@@ -47,7 +48,7 @@ export type Command =
 
 export interface Squad { id: number; type: SquadType; x: number; z: number; members: number[]; field: Field; goal: number; arriving: number; size: number; kills: number }
 export interface Barricade { id: number; cells: number[]; hp: number; max: number; x: number; z: number; alongX: boolean; len: number; age: number }
-export interface Siren { id: number; x: number; z: number; t: number }
+export interface Siren { id: number; x: number; z: number; t: number; howl?: boolean }
 export interface Strike { x: number; z: number; t: number }
 export interface Evac { id: number; x: number; z: number; phase: 'coming' | 'loading' | 'away'; t: number; aboard: number; saved: number }
 export interface Flame { x: number; z: number; t: number; b: number }
@@ -61,7 +62,7 @@ const SPEED = { civWalk: 1.7, civRun: 5, civTired: 3.5, sol: 4.4, zom: [2.5, 5.6
 const ZHP = [3, 2, 34, 4];
 const LEVELS: Record<Level, { start: number; surge: number; income: number; bank: number; turn: number; speed: number }> = {
   calm: { start: 6, surge: 0.6, income: 1.3, bank: 150, turn: 1.25, speed: 0.92 },
-  hard: { start: 11, surge: 1.35, income: 1, bank: 120, turn: 1, speed: 1 },
+  hard: { start: 13, surge: 1.45, income: 0.92, bank: 115, turn: 1, speed: 1 },
   nightmare: { start: 16, surge: 1.5, income: 0.85, bank: 100, turn: 0.75, speed: 1.1 },
 };
 /** when a player runs the infection the levels turn round: calm means a weak defence, nightmare a strong one */
@@ -554,7 +555,7 @@ export class Sim {
       for (const b of this.city.buildings) if (Math.hypot(b.doorX - sx / n, b.doorZ - sz / n) < BOARD_R && !this.b[b.id].infested) this.b[b.id].door = Math.max(this.b[b.id].door, this.doorMax(b.kind) + BOARDS);
       this.refreshCost();
       this.emit('build', sx / n, sz / n, n * C, span.alongX ? 1 : 0);
-    } else if (c.t === 'siren' || c.t === 'howl') this.sirens.push({ id: this.nextId++, x, z, t: 22 });
+    } else if (c.t === 'siren' || c.t === 'howl') this.sirens.push({ id: this.nextId++, x, z, t: 22, howl: c.t === 'howl' });
     else if (c.t === 'strike') { this.strikes.push({ x, z, t: 3.2 }); this.emit('strike', x, z); }
     else if (c.t === 'evac') { this.evacs.push({ id: this.nextId++, x, z, phase: 'coming', t: 7, aboard: 0, saved: 0 }); this.say('Landing zone set. People nearby will make for it.', 'info', x, z); }
     else if (c.t === 'infect') { const i = this.nearest(x, z, 7, 1, (k) => this.kind[k] === Kind.Civ && !this.turning[k]); if (i >= 0) { this.bite(i, -1); this.turning[i] = 4; } }
@@ -562,7 +563,7 @@ export class Sim {
       for (const b of this.city.buildings) if (Math.hypot(b.x - x, b.z - z) < BLACKOUT_R) this.b[b.id].dark = true;
       this.emit('blackout', x, z, BLACKOUT_R);
     } else {
-      const want = c.t === 'runners' ? 6 : 1, role = c.t === 'runners' ? ZRole.Runner : c.t === 'brute' ? ZRole.Brute : ZRole.Screamer;
+      const want = c.t === 'runners' ? 8 : 1, role = c.t === 'runners' ? ZRole.Runner : c.t === 'brute' ? ZRole.Brute : ZRole.Screamer;
       for (let k = 0; k < want; k++) {
         const i = this.nearest(x, z, MUTATE_R, 2, (q) => this.kind[q] === Kind.Zom && this.role[q] === 0);
         if (i < 0) break;
@@ -913,7 +914,9 @@ export class Sim {
     if (this.busy[i] > 0) { this.busy[i] -= DT; if (this.pose[i] !== Pose.Rise) this.pose[i] = Pose.Attack; return; }
     if (this.cool[i] > 0) this.cool[i] -= DT;
     const role = this.role[i];
-    const sp = SPEED.zom[role] * (1 + this.night * 0.18) * this.rules.speed * (0.88 + (this.look[i] & 63) / 260);
+    // a howl also drives on whoever hears it close by
+    const driven = this.sirens.some((q) => q.howl && Math.abs(q.x - this.x[i]) < HOWL_R && Math.abs(q.z - this.z[i]) < HOWL_R) ? 1.45 : 1;
+    const sp = driven * SPEED.zom[role] * (1 + this.night * 0.18) * this.rules.speed * (0.88 + (this.look[i] & 63) / 260);
     const steered = this.steered(i);
     if ((this.tick + i) % 5 === 0 || steered) {
       const t = this.nearest(this.x[i], this.z[i], steered ? 2.2 : 13, 1, (k) => this.kind[k] !== Kind.Zom && !this.turning[k] && this.safe[k] < this.time);
@@ -960,7 +963,7 @@ export class Sim {
   private scream(i: number): void {
     this.cool[i] = 9; this.busy[i] = 1.4; this.pose[i] = Pose.Attack;
     this.noise(this.x[i], this.z[i], 60, 5); this.emit('shriek', this.x[i], this.z[i]);
-    this.near(this.x[i], this.z[i], 14, (k) => { if (this.kind[k] === Kind.Civ) this.fear[k] = 8; });
+    this.near(this.x[i], this.z[i], 14, (k) => { if (this.kind[k] === Kind.Civ) this.fear[k] = 8; else if (this.kind[k] === Kind.Sol) this.cool[k] = Math.max(this.cool[k], 2); }); // soldiers cover their ears
   }
   private smash(i: number, c: number): void {
     const bar = this.barricades.find((b) => b.id === this.barAt[c]);
@@ -1071,7 +1074,7 @@ export class Sim {
     }
     this.cool[i] = (role === SRole.Rifle ? 0.78 : 0.95) * this.rng.range(0.85, 1.2) / (skill > 1 ? 1.8 : 1);
     const dark = this.night > 0.5 && this.darkAt(ax, az);
-    const hit = t >= 0 && this.rng.chance(skill > 1 ? 0.95 : (0.8 - d * 0.014) * (dark ? 0.6 : 1));
+    const hit = t >= 0 && this.rng.chance(skill > 1 ? 0.95 : (0.8 - d * 0.014) * (dark ? 0.45 : 1));
     const miss = hit ? 0 : this.rng.range(-0.08, 0.08);
     this.emit('shot', this.x[i], this.z[i], hit || t < 0 ? ax : ax + dz * miss * 3, hit || t < 0 ? az : az - dx * miss * 3, role);
     if (hit) this.hurtZombie(t, role === SRole.Rifle ? 1.15 : 0.9, i, dx / d, dz / d);
