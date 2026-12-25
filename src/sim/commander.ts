@@ -1,14 +1,22 @@
 import { cellX, cellZ, cellOf, G, HALF, N } from './world';
-import { COST, Kind, STRIKE_R, type Command, type Sim, type ToolId } from './sim';
+import { BOARD_R, COST, Kind, STRIKE_R, type Command, type Sim, type ToolId } from './sim';
+
+interface Pack { x: number; z: number; n: number }
 
 /** Runs the city when nobody else does: in watch mode, against a player infection, and in balance checks. */
 export class Commander {
   private next = 1;
   private lastStrike = -99;
-  private lureAt: { x: number; z: number; t: number } | null = null;
+  private lureAt: { x: number; z: number; t: number; most: number } | null = null;
+  private lastSiren = -99;
+  private lastWall = -99;
   constructor(private sim: Sim, private without: ReadonlySet<ToolId | 'lockdown'> = new Set(), private give?: (c: Command) => void) {}
 
-  private can(t: ToolId): boolean { return !this.without.has(t) && this.sim.supplies >= this.sim.price(t); }
+  private can(t: ToolId): boolean {
+    // once a siren is gathering a crowd, the strike that ends it comes first
+    const kept = this.lureAt && t !== 'strike' && t !== 'evac' && !this.without.has('strike') ? COST.strike : 0;
+    return !this.without.has(t) && this.sim.supplies >= this.sim.price(t) + kept;
+  }
   private order(c: Command): void { if (this.give) this.give(c); else this.sim.asCommander(c); }
 
   update(): void {
@@ -35,39 +43,14 @@ export class Commander {
     else if (guards.length < 2 && this.can('rifle')) this.order({ t: 'squad', type: 'rifle', x: post.x + 6, z: post.z + 4 });
     else if (!medics.length && guards.length >= 2 && this.can('medic')) this.order({ t: 'squad', type: 'medic', x: post.x, z: post.z });
 
-    // lure a crowd together, then hit it
-    const big = packs.find((p) => p.n >= 12);
-    if (this.lureAt) {
-      let z = 0, h = 0;
-      s.near(this.lureAt.x, this.lureAt.z, STRIKE_R, (i) => { if (s.kind[i] === Kind.Zom) z++; else h++; });
-      if ((z > 14 && h < 6 || s.time - this.lureAt.t > 15) && this.can('strike') && z > 7) { this.order({ t: 'strike', x: this.lureAt.x, z: this.lureAt.z }); this.lastStrike = s.time; this.lureAt = null; }
-      else if (s.time - this.lureAt.t > 21) this.lureAt = null;
-    } else if (big && s.supplies >= COST.strike + 15 && s.time - this.lastStrike > 8) {
-      let h = 0;
-      s.near(big.x, big.z, STRIKE_R, (i) => { if (s.kind[i] !== Kind.Zom) h++; });
-      if (this.can('siren')) { this.order({ t: 'siren', x: big.x, z: big.z }); this.lureAt = { x: big.x, z: big.z, t: s.time }; }
-      else if (this.can('strike') && h < 5) { this.order({ t: 'strike', x: big.x, z: big.z }); this.lastStrike = s.time; }
-    }
+    this.lure(packs, evac);
     if (s.supplies > 130) {
       const p = packs[0] ?? post;
       if (flamers < 2 && guards.length > 3 && this.can('flame')) this.order({ t: 'squad', type: 'flame', x: post.x - 5, z: post.z });
       else if (guards.length < 7 && this.can('rifle')) { const c = this.standOff(p); this.order({ t: 'squad', type: 'rifle', ...c }); }
     }
 
-    // walls across the way in to the landing zone
-    if (evac && this.can('barricade') && guards.length > 2 && s.barricades.length < 3) {
-      const threat = packs.find((p) => p.n > 7 && Math.hypot(p.x - evac.x, p.z - evac.z) < 90);
-      if (threat) {
-        let c = cellOf(threat.x, threat.z);
-        for (let k = 0; k < 60; k++) {
-          const n = s.evacField.next(c, s.costH);
-          if (n === c) break;
-          c = n;
-          const d = s.evacField.dist[c];
-          if (d < 46 && d > 20) { const span = s.barricadeSpan(cellX(c), cellZ(c)); if (span && span.cells.length <= 8) { this.order({ t: 'barricade', x: cellX(c), z: cellZ(c) }); break; } }
-        }
-      }
-    }
+    if (guards.length > 2 && s.supplies > 60) this.wall(packs);
 
     guards.forEach((q, k) => {
       const lead = q.members[0];
@@ -90,13 +73,80 @@ export class Commander {
     for (const m of medics) if (evac && Math.hypot(m.x - evac.x, m.z - evac.z) > 7) this.order({ t: 'move', squad: m.id, x: evac.x - 4, z: evac.z });
   }
 
+  /** gather a crowd in the open and hit it, or at least pull it away from the landing zone */
+  private lure(packs: Pack[], evac?: { x: number; z: number }): void {
+    const s = this.sim, l = this.lureAt;
+    if (l) {
+      const { z, h } = this.within(l.x, l.z), age = s.time - l.t;
+      // wait until no more are coming
+      if (z >= 9 && z > h * 2 && (age > 13 || (age > 5 && z <= l.most)) && this.can('strike')) { this.order({ t: 'strike', x: l.x, z: l.z }); this.lastStrike = s.time; this.lureAt = null; }
+      else { l.most = Math.max(l.most, z); if (age > 19) this.lureAt = null; }
+      return;
+    }
+    const big = packs.find((p) => p.n >= 8);
+    if (!big) return;
+    const threat = evac && packs.find((p) => p.n >= 8 && Math.hypot(p.x - evac.x, p.z - evac.z) < 48);
+    const rich = s.supplies >= COST.strike + COST.siren && !this.without.has('strike');
+    if (this.can('siren') && s.time - this.lastSiren > (rich ? 20 : 45) && (rich || threat)) {
+      const p = threat ?? big, spot = this.open(p, evac);
+      if (spot) { this.order({ t: 'siren', ...spot }); this.lastSiren = s.time; this.lureAt = { ...spot, t: s.time, most: 0 }; return; }
+    }
+    if (s.supplies < COST.strike + 15 || s.time - this.lastStrike < 8 || !this.can('strike')) return;
+    const hit = packs.find((p) => { const w = this.within(p.x, p.z); return w.z >= 11 && w.h < 5; });
+    if (hit) { this.order({ t: 'strike', x: hit.x, z: hit.z }); this.lastStrike = s.time; }
+  }
+
+  private within(x: number, z: number): { z: number; h: number } {
+    const s = this.sim, w = { z: 0, h: 0 };
+    s.near(x, z, STRIKE_R, (i) => { if (s.kind[i] === Kind.Zom) w.z++; else w.h++; });
+    return w;
+  }
+
+  /** a piece of road near a pack with nobody on it, well away from the landing zone */
+  private open(p: Pack, evac?: { x: number; z: number }): { x: number; z: number } | null {
+    const s = this.sim;
+    let best: { x: number; z: number } | null = null, bs = 1e9;
+    for (let dz = -28; dz <= 28; dz += 4) for (let dx = -28; dx <= 28; dx += 4) {
+      const c = cellOf(p.x + dx, p.z + dz), x = cellX(c), z = cellZ(c);
+      if (s.city.ground[c] !== G.Road || !s.passable(c) || Math.abs(x) > HALF - 8 || Math.abs(z) > HALF - 8) continue;
+      const away = evac ? Math.hypot(x - evac.x, z - evac.z) : 99;
+      if (away < 34) continue;
+      const score = this.within(x, z).h * 8 + Math.hypot(dx, dz) * 0.5 - Math.min(away, 70) * 0.5;
+      if (score < bs) { bs = score; best = { x, z }; }
+    }
+    return best;
+  }
+
+  /** wall off and board up the fullest homes that a pack is getting close to */
+  private wall(packs: Pack[]): void {
+    const s = this.sim, all = s.city.buildings;
+    if (!this.can('barricade') || s.time - this.lastWall < 12) return;
+    const due = s.surges.filter((q) => q.warned && !q.done).map((q) => ({ x: q.x, z: q.z, n: q.n }));
+    const near = [...due, ...packs.filter((p) => p.n >= 4)];
+    const open = all.filter((b) => { const q = s.b[b.id]; return !q.gone && !q.infested && !q.burning && q.inside > 3 && !s.boarded(b.id); });
+    let best: { x: number; z: number } | null = null, bs = 14; // people worth the price
+    for (const b of open) {
+      const d = near.reduce((m, p) => Math.min(m, Math.hypot(p.x - b.doorX, p.z - b.doorZ)), 99);
+      if (d > 50) continue;
+      for (let k = 0; k < 25; k++) {
+        const dx = (k % 5) * 6 - 12, dz = Math.floor(k / 5) * 6 - 12;
+        const span = s.barricadeSpan(b.doorX + dx, b.doorZ + dz);
+        if (!span) continue;
+        const n = span.cells.length, x = span.cells.reduce((t, c) => t + cellX(c), 0) / n, z = span.cells.reduce((t, c) => t + cellZ(c), 0) / n;
+        const score = open.reduce((t, o) => t + (Math.hypot(o.doorX - x, o.doorZ - z) < BOARD_R ? s.b[o.id].inside : 0), 0) - d * 0.2;
+        if (score > bs) { bs = score; best = { x: b.doorX + dx, z: b.doorZ + dz }; }
+      }
+    }
+    if (best) { this.order({ t: 'barricade', ...best }); this.lastWall = s.time; }
+  }
+
   private standOff(p: { x: number; z: number }, fx = 0, fz = 0): { x: number; z: number } {
     const d = Math.hypot(p.x - fx, p.z - fz) + 0.1, back = Math.min(16, d);
     const c = this.sim.nearOpen(p.x - ((p.x - fx) / d) * back, p.z - ((p.z - fz) / d) * back);
     return { x: cellX(c), z: cellZ(c) };
   }
 
-  private packs(): { x: number; z: number; n: number }[] {
+  private packs(): Pack[] {
     const s = this.sim;
     const seen = new Map<number, { x: number; z: number; n: number }>();
     for (let i = 0; i < s.top; i++) {
