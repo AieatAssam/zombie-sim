@@ -117,6 +117,10 @@ export class Sim {
   private readonly vx = new Float32Array(MAX);
   private readonly vz = new Float32Array(MAX);
   private readonly target = new Int32Array(MAX);
+  /** where someone last got stuck on a car, and for how long */
+  private readonly pinX = new Float32Array(MAX);
+  private readonly pinZ = new Float32Array(MAX);
+  private readonly pin = new Float32Array(MAX);
   top = 0;
   private free: number[] = [];
   private nextUid = 1;
@@ -212,7 +216,7 @@ export class Sim {
     this.turning[i] = this.fear[i] = this.cool[i] = this.busy[i] = this.flash[i] = 0;
     this.safe[i] = 0;
     this.breath[i] = this.rng.range(5, 10); this.inside[i] = 0; this.squad[i] = 0; this.kills[i] = 0;
-    this.look[i] = this.rng.int(0, 65535); this.vx[i] = this.vz[i] = 0; this.speed[i] = 0; this.pose[i] = 0; this.target[i] = -1;
+    this.look[i] = this.rng.int(0, 65535); this.vx[i] = this.vz[i] = 0; this.speed[i] = 0; this.pose[i] = 0; this.target[i] = -1; this.pin[i] = 0;
     this.goalX[i] = x; this.goalZ[i] = z;
     return i;
   }
@@ -323,7 +327,7 @@ export class Sim {
     for (let c = 0; c < N * N; c++) {
       const x = c % N, z = (c / N) | 0;
       const wall = solid[c] > 0 || ground[c] === G.Water || x < 1 || z < 1 || x >= N - 1 || z >= N - 1;
-      const slow = this.carAt[c] ? 2.5 : 0;
+      const slow = this.carAt[c] ? 9 : 0; // dear enough to walk round a parked car where there is room
       this.costH[c] = wall ? FAR : C + slow;
       this.costZ[c] = wall ? FAR : C + slow + (this.barAt[c] ? 26 : 0);
       this.costS[c] = this.costH[c];
@@ -817,8 +821,14 @@ export class Sim {
     const c = cellOf(this.x[i], this.z[i]);
     const n = f.next(c, cost);
     if (n === c) return c;
-    // look one step further for smoother lines
+    // look one step further for smoother lines, but keep to the cells beside a parked car: the short cut runs into it
     const m = f.next(n, cost);
+    const dx = (n % N) - (c % N), dz = ((n / N) | 0) - ((c / N) | 0);
+    if (this.carAt[m] || this.carAt[c + dx] || this.carAt[c + dz * N]) {
+      const side = dx && dz && !this.carAt[n] ? (this.carAt[c + dx] ? c + dz * N : this.carAt[c + dz * N] ? c + dx : n) : n;
+      this.wish(i, cellX(side), cellZ(side), sp);
+      return n;
+    }
     this.wish(i, (cellX(n) + cellX(m)) / 2, (cellZ(n) + cellZ(m)) / 2, sp);
     return n;
   }
@@ -1131,10 +1141,13 @@ export class Sim {
       const ax = Math.sin(k.r), az = Math.cos(k.r);
       const along = Math.max(-1.2, Math.min(1.2, (this.x[i] - k.x) * ax + (this.z[i] - k.z) * az));
       const dx = this.x[i] - k.x - ax * along, dz = this.z[i] - k.z - az * along, d = Math.hypot(dx, dz) + 0.01;
-      if (d < 1.25) {
-        const ox = dx / d, oz = dz / d, into = -(this.vx[i] * ox + this.vz[i] * oz);
-        // slide round the side instead of leaning on it for ever
-        if (into > 0) { const side = this.vx[i] * oz - this.vz[i] * ox >= 0 ? 1 : -1; vx += (ox + oz * side) * into; vz += (oz - ox * side) * into; }
+      if (Math.hypot(this.x[i] - this.pinX[i], this.z[i] - this.pinZ[i]) > 1.6) { this.pinX[i] = this.x[i]; this.pinZ[i] = this.z[i]; this.pin[i] = 0; }
+      const ox = dx / d, oz = dz / d, into = -(this.vx[i] * ox + this.vz[i] * oz);
+      if (into > 0) this.pin[i] += DT;
+      // hemmed in between a car and a wall: squeeze over the bonnet
+      if (d < 1.25 && this.pin[i] < 2) {
+        // slide round the nearer end instead of leaning on it for ever
+        if (into > 0) { const side = (Math.abs(along) < 1.2 ? (ax * oz - az * ox) * along : this.vx[i] * oz - this.vz[i] * ox) >= 0 ? 1 : -1; vx += (ox + oz * side) * into; vz += (oz - ox * side) * into; }
         vx += ox * (1.25 - d) * 9; vz += oz * (1.25 - d) * 9;
       }
     }

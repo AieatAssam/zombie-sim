@@ -180,4 +180,17 @@ describe('simulation', () => {
     run(s, 4); expect(count()).toBeGreaterThan(4); expect(count()).toBeLessThan(20);
     run(s, 11); expect(s.surges[0].left).toBe(0);
   });
+
+  it.each([[404, -34.09, -35.29], [707, -45.05, -62.0], [202, 30.03, -75.24], [1616, 83.97, -58.07]])('city %i: squads never stay stuck on a parked car', (seed, x, z) => {
+    const s = new Sim({ seed }); for (let i = 0; i < s.top; i++) s.alive[i] = 0;
+    s.surges = [{ at: 1e9, x: 0, z: 0, n: 0, warned: false, done: false }]; (s as unknown as { judge: () => void }).judge = () => {};
+    s.supplies = 400; s.send({ t: 'squad', type: 'rifle', x, z }); run(s, 4);
+    const q = s.squads[0];
+    for (const [dx, dz] of [[60, 0], [-60, 0], [0, 60], [0, -60]]) {
+      q.members.forEach((m) => { s.x[m] = x; s.z[m] = z; });
+      const c = s.nearOpen(Math.max(-110, Math.min(110, x + dx)), Math.max(-110, Math.min(110, z + dz)));
+      s.send({ t: 'move', squad: q.id, x: cellX(c), z: cellZ(c) }); run(s, 45);
+      for (const m of q.members) expect(Math.hypot(s.x[m] - q.x, s.z[m] - q.z), `towards ${dx} ${dz}`).toBeLessThan(7);
+    }
+  });
 });
