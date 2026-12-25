@@ -21,22 +21,22 @@ Every city comes from a number. The same number always gives the same streets, p
 | Landing zone | 30 | Helicopters fly out 16 people at a time. The noise draws the infected. Two at once. |
 | Rifles | 40 | Five soldiers with a 25 m reach. Gunfire is loud, and bullets hardly slow a brute. |
 | Flamers | 55 | Three soldiers who burn whole packs within 8 m. Fire spreads to buildings. |
-| Medics | 45 | Cure bitten people before they turn, and patch up soldiers. |
-| Barricade | 15 | Blocks a street from wall to wall. People can pass; the infected have to break it. |
-| Siren | 15 | Pulls in every infected nearby for 22 seconds. |
-| Air strike | 60 | Destroys everything within 11 m after 3 seconds, people included. |
+| Medics | 30 | Cure bitten people within 12 m before they turn, even behind a broken door, and patch up soldiers. |
+| Barricade | 10 | Blocks a street from wall to wall and boards up doors within 20 m. People can pass; the infected have to break it. |
+| Siren | 15 | Lures infected away for 22 seconds, unless they already have someone closer. |
+| Air strike | 70 | Destroys everything within 11 m after 3 seconds, people included. |
 | Lockdown | free | People stay in and brace their doors, but no one goes to the landing zones and supplies come in slower. |
 
 Each squad already in the city makes the next one 8 dearer. Supplies arrive steadily, with a little extra for every person flown out.
 
 | Be the outbreak | Cost | What it does |
 |---|---|---|
-| Infect | 20 | Someone out in the open turns within seconds. |
-| Howl | 10 | Calls the horde to one spot. |
-| Runners | 25 | Six walkers become fast and fragile. |
-| Brute | 40 | One walker grows huge and tears through doors. |
-| Screamer | 30 | Its shriek pulls the horde towards anyone it sees. |
-| Blackout | 45 | Cuts a district's power, so soldiers miss more. |
+| Infect | 25 | Someone out in the open turns within seconds. |
+| Howl | 10 | Calls the horde to one spot, and those close by speed up. |
+| Runners | 25 | Eight walkers become fast and fragile. |
+| Brute | 30 | One walker grows huge and tears through doors. |
+| Screamer | 20 | Its shriek calls the horde and stops nearby soldiers shooting for 2 seconds. |
+| Blackout | 35 | Cuts a district's power, so soldiers miss more. |
 
 ## Controls
 

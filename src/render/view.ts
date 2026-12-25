@@ -6,7 +6,7 @@ import { Beams, Debris, Maps, Marks, Particles } from './effects';
 import { Post } from './post';
 import { Rig } from './camera';
 import { Pace } from './pace';
-import { barrier, helicopter, jet, propMaterial, sirenPost } from './props';
+import { barrier, helicopter, jet, planks, propMaterial, sirenPost } from './props';
 import { BLACKOUT_R, GAME_LENGTH, Kind, MUTATE_R, STRIKE_R, type Sim, type ToolId, type Fx } from '../sim/sim';
 import { C, cellX, cellZ } from '../sim/world';
 
@@ -54,6 +54,8 @@ export class View {
   private stateTex = new THREE.DataTexture();
   private show: { fall: number; soot: number; lit: number }[] = [];
   private bars: THREE.InstancedMesh;
+  private boards: THREE.InstancedMesh;
+  private boardMark = -1;
   private sirens: THREE.Mesh[] = [];
   private copters = new Map<string, THREE.Group>();
   private spare = new Map<string, THREE.Group[]>();
@@ -90,10 +92,11 @@ export class View {
     this.sun.castShadow = true; this.sun.shadow.mapSize.set(tier.shadow, tier.shadow); this.sun.shadow.bias = -0.0006; this.sun.shadow.normalBias = 0.12;
     const s = this.sun.shadow.camera; s.left = s.bottom = -150; s.right = s.top = 150; s.near = 10; s.far = 520;
     this.bars = new THREE.InstancedMesh(barrier(), propMaterial(), 200); this.bars.castShadow = this.bars.receiveShadow = true; this.bars.frustumCulled = false; this.bars.count = 0;
+    this.boards = new THREE.InstancedMesh(planks(), propMaterial(), 200); this.boards.receiveShadow = true; this.boards.frustumCulled = false; this.boards.count = 0; this.boards.visible = false;
     this.people.mesh.castShadow = tier.live;
     // stains are only kept on the graphics card, and everything has to be sent again
     canvas.addEventListener('webglcontextrestored', () => { this.maps.reset(); this.stale = true; this.stateTex.needsUpdate = true; });
-    this.scene.add(this.sun, this.sun.target, this.sky, this.people.mesh, this.people.ghost, this.people.blobs, this.bits.mesh, this.beams.mesh, this.marks.mesh, this.debris.mesh, this.bars);
+    this.scene.add(this.sun, this.sun.target, this.sky, this.people.mesh, this.people.ghost, this.people.blobs, this.bits.mesh, this.beams.mesh, this.marks.mesh, this.debris.mesh, this.bars, this.boards);
   }
 
   load(sim: Sim): void {
@@ -373,6 +376,21 @@ export class View {
         }
       }
       this.bars.count = n; this.bars.visible = n > 0; this.bars.instanceMatrix.needsUpdate = true; if (this.bars.instanceColor) this.bars.instanceColor.needsUpdate = true;
+    }
+
+    let nailed = 0;
+    for (const b of sim.city.buildings) if (sim.boarded(b.id) && !sim.b[b.id].gone && !sim.b[b.id].infested) nailed = (nailed * 31 + b.id + 1) % 1e9;
+    if (nailed !== this.boardMark) {
+      this.boardMark = nailed;
+      let n = 0;
+      const o = this.o;
+      for (const b of sim.city.buildings) {
+        if (n >= 200 || !sim.boarded(b.id) || sim.b[b.id].gone || sim.b[b.id].infested) continue;
+        o.position.set(b.doorX - [0, 1, 0, -1][b.face], 0, b.doorZ - [1, 0, -1, 0][b.face]); o.rotation.set(0, b.face * Math.PI / 2, 0);
+        o.position.x += [0, 1, 0, -1][b.face] * 0.12; o.position.z += [1, 0, -1, 0][b.face] * 0.12; o.updateMatrix();
+        this.boards.setMatrixAt(n++, o.matrix);
+      }
+      this.boards.count = n; this.boards.visible = n > 0; this.boards.instanceMatrix.needsUpdate = true;
     }
 
     for (const f of sim.flames) {
