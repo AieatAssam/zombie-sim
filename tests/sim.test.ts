@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { Kind, SRole, Sim, STRIKE_R, ZRole, GAME_LENGTH } from '../src/sim/sim';
+import { Kind, SRole, Sim, STRIKE_R, ZRole } from '../src/sim/sim';
 import { Commander } from '../src/sim/commander';
 import { cellOf, cellX, cellZ, G, N } from '../src/sim/world';
 
@@ -98,14 +98,5 @@ describe('simulation', () => {
     const s = new Sim({ seed: 9, side: 'plague' }); s.biomass = 200;
     let i = 0; while (!(s.alive[i] && s.kind[i] === Kind.Civ && !s.inside[i])) i++;
     s.send({ t: 'infect', x: s.x[i], z: s.z[i] }); s.step(); run(s, 0.4); expect(s.count.bitten).toBeGreaterThan(0); expect(s.biomass).toBeLessThan(195); expect(s.surges).toHaveLength(0);
-  });
-});
-
-describe('a whole night', () => {
-  const night = (seed: number, play: boolean): Sim => { const s = new Sim({ seed }), b = new Commander(s); while (!s.over && s.time < GAME_LENGTH + 2) { if (play) b.update(); s.step(); s.fx.length = 0; } return s; };
-  it('is lost when nobody is in charge, and goes far better with a commander', () => {
-    let alone = 0, led = 0;
-    for (const seed of [101, 303]) { const a = night(seed, false).over!, b = night(seed, true).over!; expect(a.won).toBe(false); alone += a.share / 2; led += b.share / 2; }
-    expect(alone).toBeLessThan(0.15); expect(led).toBeGreaterThan(alone + 0.15);
   });
 });

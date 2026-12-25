@@ -31,7 +31,7 @@ export class Commander {
     const medics = s.squads.filter((q) => q.type === 'medic');
     const post = evac ?? { x: 0, z: 0 };
     const flamers = guards.filter((q) => q.type === 'flame').length;
-    if (guards.length === 1 && !flamers && !this.without.has('flame')) { if (this.can('flame')) this.order({ t: 'squad', type: 'flame', x: post.x - 5, z: post.z }); }
+    if (guards.length === 2 && !flamers && !this.without.has('flame')) { if (this.can('flame')) this.order({ t: 'squad', type: 'flame', x: post.x - 5, z: post.z }); }
     else if (guards.length < 2 && this.can('rifle')) this.order({ t: 'squad', type: 'rifle', x: post.x + 6, z: post.z + 4 });
     else if (!medics.length && guards.length >= 2 && this.can('medic')) this.order({ t: 'squad', type: 'medic', x: post.x, z: post.z });
 
@@ -55,8 +55,8 @@ export class Commander {
     }
 
     // walls across the way in to the landing zone
-    if (evac && this.can('barricade') && s.supplies > 45 && s.barricades.length < 6) {
-      const threat = packs.find((p) => Math.hypot(p.x - evac.x, p.z - evac.z) < 90);
+    if (evac && this.can('barricade') && guards.length > 2 && s.barricades.length < 3) {
+      const threat = packs.find((p) => p.n > 7 && Math.hypot(p.x - evac.x, p.z - evac.z) < 90);
       if (threat) {
         let c = cellOf(threat.x, threat.z);
         for (let k = 0; k < 60; k++) {
@@ -73,6 +73,15 @@ export class Commander {
       const lead = q.members[0];
       if (lead === undefined) return;
       if (k === 0 && evac) { if (Math.hypot(q.x - evac.x, q.z - evac.z) > 9) this.order({ t: 'move', squad: q.id, x: evac.x + 5, z: evac.z + 4 }); return; }
+      if (q.type === 'flame' && evac) {
+        // a short reach, so they stand in the way of whatever is coming for the landing zone
+        let t = packs[0], td = 1e9;
+        for (const p of packs) { const d = Math.hypot(p.x - evac.x, p.z - evac.z); if (d < td) { td = d; t = p; } }
+        if (!t) return;
+        const c = this.sim.nearOpen(evac.x + ((t.x - evac.x) / (td + 0.1)) * 11, evac.z + ((t.z - evac.z) / (td + 0.1)) * 11);
+        if (Math.hypot(cellX(c) - q.x, cellZ(c) - q.z) > 7) this.order({ t: 'move', squad: q.id, x: cellX(c), z: cellZ(c) });
+        return;
+      }
       // the others go to the closest pack they can handle
       let best: { x: number; z: number } | null = null, bd = 1e9;
       for (const p of packs) { const d = Math.hypot(p.x - s.x[lead], p.z - s.z[lead]) + (p.n > 25 ? 50 : 0); if (d < bd) { bd = d; best = p; } }

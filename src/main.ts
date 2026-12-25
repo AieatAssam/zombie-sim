@@ -346,6 +346,8 @@ const pins: { el: HTMLElement; x: number; z: number; until: number; surge?: numb
 function pin(x: number, z: number, secs: number, bad: boolean, surge?: number): void {
   const el = document.createElement('div'); el.className = `pin ${bad ? 'bad' : ''}`; el.innerHTML = '<span>!</span>'; $('#pins').append(el);
   pins.push({ el, x, z, until: performance.now() + secs * 1000, surge });
+  const old = pins.filter((p) => p.surge === undefined);
+  if (old.length > 5) old[0].until = 0; // only the newest few, so they still mean something
 }
 function news(): void {
   if (newsSeen > sim.news.length) newsSeen = sim.news.length;

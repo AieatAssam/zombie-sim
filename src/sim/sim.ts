@@ -709,7 +709,7 @@ export class Sim {
           if (i >= 0) { this.remove(i); e.aboard++; e.saved++; this.count.evacuated++; this.supplies = Math.min(400, this.supplies + 0.9); this.emit('board', e.x, e.z); }
         }
         if (this.tick % 30 === 0) this.noise(e.x, e.z, 16, 1.5);
-        if (e.t <= 0 || e.aboard >= 16) { e.phase = 'away'; e.t = 9; if (e.aboard) this.say(`${e.aboard} people flown out.`, 'good', e.x, e.z); e.aboard = 0; }
+        if (e.t <= 0 || e.aboard >= 16) { e.phase = 'away'; e.t = 9; if (e.aboard) this.say(`${e.aboard} ${e.aboard === 1 ? 'person' : 'people'} flown out.`, 'good', e.x, e.z); e.aboard = 0; }
       } else if (e.t <= 0) {
         if (e.phase === 'away') { e.phase = 'coming'; e.t = 4; } else { e.phase = 'loading'; e.t = 9; }
       }
@@ -1061,7 +1061,7 @@ export class Sim {
   private heal(i: number): void {
     const p = this.nearest(this.x[i], this.z[i], 9, 1, (k) => this.kind[k] !== Kind.Zom && (this.turning[k] > 0 || (this.kind[k] === Kind.Sol && this.hp[k] < 3)));
     if (p < 0 || this.cool[i] > 0.4) return;
-    this.cool[i] = 1.4;
+    this.cool[i] = 1.1;
     if (this.turning[p] > 0) { this.turning[p] = 0; this.safe[p] = this.time + 10; this.count.cured++; this.fear[p] = 3; if (this.kind[p] === Kind.Sol) this.hp[p] = 2; } else this.hp[p]++;
     this.emit('heal', this.x[p], this.z[p], this.x[i], this.z[i]);
   }

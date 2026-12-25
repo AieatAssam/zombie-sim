@@ -143,7 +143,7 @@ export function generateCity(seed: number): City {
     const b: Building = {
       id, kind, cx, cz, cw, cd, w: cw * C, d: cd * C, x: (cx + cw / 2) * C - HALF, z: (cz + cd / 2) * C - HALF, h,
       door: 0, doorX: 0, doorZ: 0, face: 0,
-      capacity: Math.round(Math.min(60, kind === 'house' ? 6 : (area * Math.max(1, h / 3.4)) / 26)),
+      capacity: Math.round(Math.min(60, kind === 'house' ? 6 : (area * Math.max(1, h / 3.4)) / 24)),
       look: rng.int(0, 1023),
     };
     for (let z = cz; z < cz + cd; z++) for (let x = cx; x < cx + cw; x++) solid[z * N + x] = id + 1;
