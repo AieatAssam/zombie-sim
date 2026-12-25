@@ -140,14 +140,15 @@ function water(): THREE.Mesh {
       float wave(vec2 p){ return n(p*0.35+uTime*vec2(0.22,0.31)) + 0.6*n(p*0.9-uTime*vec2(0.3,0.12)) + 0.35*n(p*2.3+uTime*vec2(-0.4,0.5)); }
       void main(){
         vec2 p = w.xz; float a = wave(p), dx = wave(p+vec2(0.25,0.0)) - a, dz = wave(p+vec2(0.0,0.25)) - a;
-        vec3 nor = normalize(vec3(-dx*2.2, 1.0, -dz*2.2));
+        float far = smoothstep(35.0, 150.0, distance(cameraPosition, w)); // ripples smaller than a pixel turn to static
+        vec3 nor = normalize(vec3(-dx, 0.45 + far * 0.9, -dz));
         vec3 v = normalize(cameraPosition - w);
         vec3 deep = mix(vec3(0.012,0.075,0.105), vec3(0.004,0.012,0.032), uNight);
         vec3 sky = mix(vec3(0.62,0.30,0.20), vec3(0.03,0.05,0.13), uNight);
-        float fr = pow(1.0 - max(dot(nor, v), 0.0), 4.0);
-        float sp = pow(max(dot(reflect(-normalize(uSun), nor), v), 0.0), 60.0);
+        float fr = pow(1.0 - clamp(dot(nor, v), 0.0, 1.0), 4.0);
+        float sp = pow(max(dot(reflect(-normalize(uSun), nor), v), 0.0), mix(60.0, 22.0, far)) * mix(1.0, 0.3, far);
         vec3 c = mix(deep * (0.75 + a * 0.5), sky, clamp(fr + 0.06, 0.0, 0.8)) + sp * mix(vec3(1.5,0.8,0.4), vec3(0.25,0.32,0.5), uNight);
-        vec2 q = p + vec2(dx, dz) * 14.0; vec3 l = vec3(0.0);
+        vec2 q = p + vec2(dx, dz) * 7.0; vec3 l = vec3(0.0);
         for (int i = 0; i < 4; i++) { vec2 r = q + normalize(w.xz - cameraPosition.xz + 0.001) * float(i) * 2.6; if (abs(r.x) < 120.0 && abs(r.y) < 120.0) l += texture2D(uLight, vec2(r.x/240.0+0.5, 0.5-r.y/240.0)).rgb; }
         c += l * 0.15 * (0.35 + a * 0.4);
         gl_FragColor = vec4(c, 1.0);
@@ -271,11 +272,14 @@ function buildingMesh(city: City): THREE.Mesh {
     vertex: `${crush} vExt = ext; vSt = st; vSt2 = st2;`,
     fragHead: 'varying vec4 vExt; varying vec4 vSt; varying vec4 vSt2; vec3 winGlow;',
     color: `
-      if (uClear.w > 0.0 && vWorld.y > 1.6) { // open a hole in whatever stands between the camera and the spot that matters
+      float cut = 0.0;
+      if (uClear.w > 0.0) { // open a hole in whatever stands between the camera and the spot that matters
         vec3 ray = uClear.xyz - cameraPosition; float len = length(ray); ray /= len; vec3 rel = vWorld - cameraPosition; float along = dot(rel, ray);
         float off = length(rel - ray * along);
-        float keep = smoothstep(uClear.w * 0.62, uClear.w, off) + smoothstep(len - 1.0, len + 1.0, along);
-        if (keep < 0.92 && fract(52.98 * fract(dot(floor(gl_FragCoord.xy), vec2(0.0671, 0.00584)))) > keep - 0.02) discard;
+        cut = max(max(off - uClear.w * 0.86, along - len), 1.6 - vWorld.y);
+        float line = 0.05 + fwidth(cut) * 1.6;
+        if (cut < 0.0) discard;
+        cut = 1.0 - smoothstep(0.0, line, cut);
       }
       winGlow = vec3(0.0);
       float surf = floor(vExt.w + 0.5); vec2 uv = vExt.yz; float id = floor(vExt.x + 0.5);
@@ -306,8 +310,9 @@ function buildingMesh(city: City): THREE.Mesh {
       else if (surf == 6.0) { diffuseColor.rgb *= 0.8 + 0.2 * step(0.5, fract(uv.x * 1.6)); }
       else if (surf == 7.0) { winGlow = vec3(1.0, 0.1, 0.05) * sick * 0.7; }
       diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.035, 0.03, 0.035), clamp(soot * (0.45 + 0.75 * vnoise(vWorld.xz * 0.6 + vWorld.y * 0.5)), 0.0, 0.92));
-      diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.19, 0.17, 0.16) * (0.5 + vnoise(vWorld.xz * 2.0)), vSt.x * 0.85);
-      winGlow *= 1.0 - vSt.x;`,
+      diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.15, 0.13, 0.12) * (0.5 + 0.6 * h21(floor(mat2(0.8, 0.6, -0.6, 0.8) * vWorld.xz * 0.7)) + 0.5 * h21(floor(mat2(0.6, -0.8, 0.8, 0.6) * vWorld.xz * 1.6))), vSt.x * 0.85);
+      winGlow *= 1.0 - vSt.x;
+      diffuseColor.rgb *= 1.0 - cut * 0.7; winGlow = mix(winGlow, vec3(0.42, 0.62, 0.85), cut * 0.8); // a clean lit edge around the hole`,
     glow: 'totalEmissiveRadiance += winGlow;',
   });
   const geo = B.geometry();
@@ -334,7 +339,9 @@ export function buildCity(city: City, texture: number): CityView {
   const group = new THREE.Group();
   const sway = 'float sw = position.y * position.y * 0.004; transformed.x += sin(uTime * 1.3 + instanceMatrix[3].x) * sw; transformed.z += cos(uTime * 1.1 + instanceMatrix[3].z) * sw;';
   const vc = (h: Parameters<typeof patch>[1] = {}): THREE.MeshLambertMaterial => patch(lambert({ vertexColors: true }), h);
-  group.add(water(), groundMesh(city, texture), banks(city), buildingMesh(city));
+  // nearest and tallest first, so what they hide is never shaded; the water covers the whole screen and goes last
+  const layers: [THREE.Mesh, number][] = [[buildingMesh(city), -3], [banks(city), 1], [groundMesh(city, texture), 2], [water(), 3]];
+  for (const [m, order] of layers) { m.renderOrder = order; group.add(m); }
 
   const by = (k: string): typeof city.props => city.props.filter((p) => p.kind === k);
   const t = new Builder();
@@ -379,7 +386,7 @@ export function buildCity(city: City, texture: number): CityView {
 
   return {
     group, cars, lamps: by('lamp').map((q) => ({ x: q.x + Math.sin(q.r) * 1.4, z: q.z + Math.cos(q.r) * 1.4 })),
-    dispose() { group.traverse((o) => { if (o instanceof THREE.Mesh) { o.geometry.dispose(); const m = o.material as THREE.MeshLambertMaterial; m.map?.dispose(); m.dispose(); } }); },
+    dispose() { group.traverse((o) => { if (o instanceof THREE.Mesh) { o.geometry.dispose(); const m = o.material as THREE.MeshLambertMaterial; m.map?.dispose(); m.dispose(); o.customDepthMaterial?.dispose(); if (o instanceof THREE.InstancedMesh) o.dispose(); } }); },
   };
 }
 

@@ -4,7 +4,7 @@ A living city, one night, and an infection. Save the people, become the outbreak
 
 **[Play it in your browser](https://aieatassam.github.io/zombie-sim/)** on a computer or a phone. Nothing to install.
 
-![North Lenox at night, with people crowding around a landing zone](screenshot-v9.png)
+![North Lenox at night, with people crowding around a landing zone](screenshot-v10.png)
 
 ## Three ways to play
 
@@ -44,14 +44,14 @@ Each squad already in the city makes the next one 8 dearer. Supplies arrive stea
 |---|---|---|
 | Move the map | Drag, `WASD` or arrows | Drag |
 | Zoom | Wheel, `+` `-` | Pinch |
-| Turn and tilt | Right drag, `Q` `E` | Twist |
+| Turn and tilt | Right drag, `Q` `E` | Twist to turn, slide two fingers up or down to tilt |
 | Use a command | `1` to `7`, then click. Hold `Shift` to place several | Tap the sign, tap the city, then Place here |
-| Send a squad | Click it, then click the city. `Tab` cycles | Tap it, then tap the city |
+| Send a squad | Click it, then click the city. `Tab` and `Shift+Tab` cycle, `Esc` lets go | Tap it, then tap the city |
 | Take control of anyone | Click them, then `F` | Tap them, then Take control |
-| While in control | `WASD`, mouse to aim, hold click to act, `Shift` to walk, `Esc` to let go | Stick and buttons |
+| While in control | `WASD`, mouse to aim, hold click to act, `Shift` to walk, `Q` `E` or right drag to turn the view, `Esc` to let go | Stick and buttons |
 | Lockdown, pause, speed, sound | `L`, `Space`, `,` `.`, `M` | Buttons |
 
-You can give orders while paused.
+You can give orders while paused. A warning at the edge of the screen takes you there when pressed; a number on it means several in one place.
 
 ## Who is out there
 
@@ -61,7 +61,7 @@ You can give orders while paused.
 | Soldiers | Blue; flamers orange, medics white, police navy | Hold where you send them and step back when crowded. Three bites and they are infected |
 | Walkers | Green skin, arms out | Follow people and noise, beat on doors and barricades |
 | Runners | Red shirts | Twice as fast, easier to stop |
-| Brutes | Huge and dark | Break doors and barricades ten times faster |
+| Brutes | Huge, purple and green | Break doors and barricades ten times faster |
 | Screamers | Pale | Call everyone nearby |
 
 A bitten person turns in 7 to 13 seconds. Behind a broken door it goes faster, and windows flash red while it happens. Four times a night the sewers burst open; diamonds on the clock show when.

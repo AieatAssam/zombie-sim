@@ -8,12 +8,15 @@ export class Rig {
   private cx = 0; private cz = 0; private cd = 190; private cy = 0.3; private ct = 0;
   private shake = 0;
   private ray = new THREE.Raycaster();
+  private v2 = new THREE.Vector2();
   /** a person to stay with, in the first-hand view */
   follow: { x: number; z: number } | null = null;
 
   jump(x: number, z: number, dist = 190): void { this.x = this.cx = x; this.z = this.cz = z; this.cd = dist; }
   look(x: number, z: number, dist?: number): void { this.x = x; this.z = z; if (dist) this.dist = dist; }
-  kick(x: number, z: number, power: number): void { const d = Math.hypot(x - this.cx, z - this.cz); this.shake = Math.min(1.6, this.shake + power * Math.max(0, 1 - d / 140)); }
+  kick(x: number, z: number, power: number): void { this.shake = Math.min(1.6, this.shake + power * this.nearness(x, z)); }
+  /** 1 where the camera looks, 0 from 140 m away */
+  nearness(x: number, z: number): number { return Math.max(0, 1 - Math.hypot(x - this.cx, z - this.cz) / 140); }
 
   pan(dx: number, dy: number, height: number): void {
     const k = (this.dist * 2 * Math.tan((this.cam.fov * Math.PI) / 360)) / height;
@@ -43,7 +46,7 @@ export class Rig {
     this.cam.updateMatrixWorld();
   }
   ground(nx: number, ny: number, y = 0): { x: number; z: number } | null {
-    this.ray.setFromCamera(new THREE.Vector2(nx, ny), this.cam);
+    this.ray.setFromCamera(this.v2.set(nx, ny), this.cam);
     const { origin: o, direction: d } = this.ray.ray;
     if (d.y > -0.02) return null;
     const t = (y - o.y) / d.y;

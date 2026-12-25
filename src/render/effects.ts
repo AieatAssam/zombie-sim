@@ -9,19 +9,27 @@ class Batch {
   readonly geo = new THREE.InstancedBufferGeometry();
   readonly mesh: THREE.Mesh;
   private at: THREE.InstancedBufferAttribute[] = [];
+  private raw: Float32Array[] = [];
   constructor(readonly cap: number, names: string[], mat: THREE.Material) {
     this.geo.setAttribute('position', new THREE.Float32BufferAttribute(quad(), 3));
-    for (const n of names) { const a = new THREE.InstancedBufferAttribute(new Float32Array(cap * 4), 4); a.setUsage(THREE.DynamicDrawUsage); this.geo.setAttribute(n, a); this.at.push(a); }
+    for (const n of names) { const a = new THREE.InstancedBufferAttribute(new Float32Array(cap * 4), 4); a.setUsage(THREE.DynamicDrawUsage); this.geo.setAttribute(n, a); this.at.push(a); this.raw.push(a.array as Float32Array); }
     this.mesh = new THREE.Mesh(this.geo, mat);
     this.mesh.frustumCulled = false;
   }
-  put(...v: number[]): void { if (this.n >= this.cap) return; for (let k = 0; k < this.at.length; k++) { const a = this.at[k].array as Float32Array, o = this.n * 4; a[o] = v[k * 4]; a[o + 1] = v[k * 4 + 1]; a[o + 2] = v[k * 4 + 2]; a[o + 3] = v[k * 4 + 3]; } this.n++; }
-  flush(): void { this.geo.instanceCount = this.n; for (const a of this.at) { a.clearUpdateRanges(); a.addUpdateRange(0, this.n * 4); a.needsUpdate = true; } this.n = 0; }
+  put(a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i = 0, j = 0, k = 0, l = 0): void {
+    if (this.n >= this.cap) return;
+    const o = this.n++ * 4, [A, B, E] = this.raw;
+    A[o] = a; A[o + 1] = b; A[o + 2] = c; A[o + 3] = d; B[o] = e; B[o + 1] = f; B[o + 2] = g; B[o + 3] = h;
+    if (E) { E[o] = i; E[o + 1] = j; E[o + 2] = k; E[o + 3] = l; }
+  }
+  /** an empty upload range means the whole buffer to WebGL, so nothing is sent when there is nothing to draw */
+  flush(): void { this.geo.instanceCount = this.n; this.mesh.visible = this.n > 0; if (this.n) for (const a of this.at) { a.clearUpdateRanges(); a.addUpdateRange(0, this.n * 4); a.needsUpdate = true; } this.n = 0; }
 }
 
 const FLAT = `attribute vec4 a; attribute vec4 b; varying vec2 v; varying vec4 c;
   void main(){ v = position.xy; c = b; gl_Position = vec4((a.x + position.x * a.z) / ${(SPAN / 2).toFixed(1)}, -(a.y + position.y * a.w) / ${(SPAN / 2).toFixed(1)}, 0.0, 1.0); }`;
 
+const LIGHTS = 900;
 /** Lights and stains, both drawn from above into textures the whole city reads. */
 export class Maps {
   readonly light = new THREE.WebGLRenderTarget(256, 256, { type: THREE.HalfFloatType, depthBuffer: false });
@@ -36,7 +44,7 @@ export class Maps {
 
   constructor(size: number) {
     this.decal = new THREE.WebGLRenderTarget(size, size, { depthBuffer: false });
-    this.lights = new Batch(700, ['a', 'b'], new THREE.ShaderMaterial({ vertexShader: FLAT, fragmentShader: 'varying vec2 v; varying vec4 c; void main(){ float d = max(0.0, 1.0 - dot(v, v)); gl_FragColor = vec4(c.rgb * d * d, 1.0); }', blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor, depthTest: false, depthWrite: false, transparent: true, side: THREE.DoubleSide }));
+    this.lights = new Batch(LIGHTS, ['a', 'b'], new THREE.ShaderMaterial({ vertexShader: FLAT, fragmentShader: 'varying vec2 v; varying vec4 c; void main(){ float d = max(0.0, 1.0 - dot(v, v)); gl_FragColor = vec4(c.rgb * d * d, 1.0); }', blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor, depthTest: false, depthWrite: false, transparent: true, side: THREE.DoubleSide }));
     this.stains = new Batch(300, ['a', 'b'], new THREE.ShaderMaterial({
       vertexShader: FLAT, depthTest: false, depthWrite: false, transparent: true, side: THREE.DoubleSide, blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
       fragmentShader: `varying vec2 v; varying vec4 c; float h(vec2 p){ p = fract(p*vec2(123.34,456.21)); p += dot(p,p+45.32); return fract(p.x*p.y); }
@@ -46,9 +54,9 @@ export class Maps {
     this.ls.add(this.lights.mesh); this.ds.add(this.stains.mesh);
     U.uLight.value = this.light.texture; U.uDecal.value = this.decal.texture;
   }
-  glow(x: number, z: number, r: number, cr: number, cg: number, cb: number): void { this.lights.put(x, z, r, r, cr, cg, cb, 1); }
+  glow(x: number, z: number, r: number, cr: number, cg: number, cb: number): void { if (this.lights.n < LIGHTS - this.lamps.length) this.lights.put(x, z, r, r, cr, cg, cb, 1); } // the street lamps keep their places
   stain(x: number, z: number, r: number, cr: number, cg: number, cb: number, a: number): void { this.stains.put(x, z, r, r, cr, cg, cb, a); }
-  reset(): void { this.fresh = true; }
+  reset(): void { this.fresh = true; this.stains.n = this.lights.n = 0; }
   render(r: THREE.WebGLRenderer): void {
     const lamp = U.uLamp.value;
     if (lamp > 0.01) for (const l of this.lamps) if (l.on > 0) this.lights.put(l.x, l.z, 11, 11, 1.0 * lamp * l.on, 0.56 * lamp * l.on, 0.2 * lamp * l.on, 1);
@@ -71,40 +79,47 @@ export class Particles {
   private d: Float32Array;
   private n = 0;
   constructor(readonly cap: number) {
-    this.d = new Float32Array(cap * P);
+    this.d = new Float32Array(cap * P); this.g = new Float32Array(cap); this.seed = new Float32Array(cap);
     this.batch = new Batch(cap, ['a', 'b', 'e'], new THREE.ShaderMaterial({
       uniforms: { uTime: U.uTime, uNight: U.uNight, uLight: U.uLight }, transparent: true, depthWrite: false, blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
-      vertexShader: `attribute vec4 a; attribute vec4 b; attribute vec4 e; varying vec2 v; varying vec4 c; varying vec2 k; varying vec3 lit; uniform sampler2D uLight; uniform float uNight;
-        void main(){ v = position.xy; c = b; k = e.xy; vec4 p = viewMatrix * vec4(a.xyz, 1.0); float s = sin(e.z), o = cos(e.z); p.xy += mat2(o, s, -s, o) * position.xy * a.w; gl_Position = projectionMatrix * p;
-          lit = mix(vec3(0.85, 0.72, 0.66), vec3(0.13, 0.15, 0.24), uNight) + texture2D(uLight, vec2(a.x / 240.0 + 0.5, 0.5 - a.z / 240.0)).rgb * 1.3 * exp(-a.y * 0.08); }`,
-      fragmentShader: `varying vec2 v; varying vec4 c; varying vec2 k; varying vec3 lit; float h(vec2 p){ p = fract(p*vec2(123.34,456.21)); p += dot(p,p+45.32); return fract(p.x*p.y); }
+      vertexShader: `attribute vec4 a; attribute vec4 b; attribute vec4 e; varying vec2 v; varying vec4 c; varying vec2 k; varying vec3 lit; varying float s; uniform sampler2D uLight; uniform float uNight;
+        void main(){ v = position.xy; c = b; k = e.xy; s = e.w; vec4 p = viewMatrix * vec4(a.xyz, 1.0); p.xy += position.xy * a.w; float co = cos(e.z), si = sin(e.z); v = mat2(co, si, -si, co) * v; 
+          p.xyz *= 1.0 - min(0.6, a.w * 1.2 / length(p.xyz)); // nearer, but the same size on screen: walls and ground no longer slice it
+          gl_Position = projectionMatrix * p;
+          vec3 lm = texture2D(uLight, vec2(a.x / 240.0 + 0.5, 0.5 - a.z / 240.0)).rgb; lm /= 1.0 + max(lm.r, max(lm.g, lm.b));
+          float up = 0.5 + 0.5 * position.y; // the sky lights the top, the street lights the underside
+          lit = mix(vec3(1.0, 0.8, 0.66), vec3(0.16, 0.2, 0.34), uNight) * (0.45 + 0.75 * up) + lm * (1.0 - 0.75 * up) * 0.9 * exp(-a.y * 0.1); }`,
+      fragmentShader: `varying vec2 v; varying vec4 c; varying vec2 k; varying vec3 lit; varying float s; float h(vec2 p){ p = fract(p*vec2(123.34,456.21)); p += dot(p,p+45.32); return fract(p.x*p.y); }
         float n(vec2 p){ vec2 i=floor(p),f=fract(p); f=f*f*(3.0-2.0*f); return mix(mix(h(i),h(i+vec2(1,0)),f.x),mix(h(i+vec2(0,1)),h(i+vec2(1,1)),f.x),f.y); }
-        void main(){ float d = 1.0 - length(v); if (d <= 0.0) discard; float t = k.y > 0.5 ? d * d : smoothstep(0.0, 0.75, d + (n(v * 2.6 + c.r * 13.0) - 0.5) * 0.9 * step(0.02, c.a)); float a = t * c.a;
-          vec3 col = k.x > 0.5 ? c.rgb : c.rgb * lit; gl_FragColor = vec4(col * a, k.x > 0.5 ? a * k.y * 0.0 + a * 0.25 : a); }`,
+        void main(){ float d = 1.0 - length(v); if (d <= 0.0) discard; float t = k.y > 0.5 ? d * d : smoothstep(0.0, 0.75, d + (n(v * 2.6 + k.x + c.r * 13.0 + s) - 0.5) * 0.9 * step(0.02, c.a)); float a = t * c.a;
+          vec3 col = k.x > 0.5 ? c.rgb : c.rgb * lit; gl_FragColor = vec4(col * a, k.x > 0.5 ? a * 0.25 : a); }`,
     }));
     this.mesh = this.batch.mesh; this.mesh.renderOrder = 8;
   }
   /** glow: lights itself; spark: small hot dot */
   add(x: number, y: number, z: number, vx: number, vy: number, vz: number, size: number, grow: number, life: number, r: number, g: number, b: number, alpha: number, glow = 0, grav = 0): void {
-    if (this.n >= this.cap) return;
-    this.d.set([x, y, z, vx, vy, vz, size, grow, life, life, r, g, b, alpha * (glow ? -1 : 1)], this.n * P);
-    this.g[this.n] = grav; this.n++;
+    // when full, the new replaces something old: a strike must never be missing its fire
+    const i = this.n < this.cap ? this.n++ : (this.next = (this.next + 1) % this.cap), d = this.d, o = i * P;
+    d[o] = x; d[o + 1] = y; d[o + 2] = z; d[o + 3] = vx; d[o + 4] = vy; d[o + 5] = vz; d[o + 6] = size; d[o + 7] = grow; d[o + 8] = d[o + 9] = life; d[o + 10] = r; d[o + 11] = g; d[o + 12] = b; d[o + 13] = glow ? -alpha : alpha;
+    this.g[i] = grav; this.seed[i] = Math.random() * 40;
   }
-  private g = new Float32Array(4000);
+  private g: Float32Array;
+  private seed: Float32Array;
+  private next = 0;
   reset(): void { this.n = 0; }
   update(dt: number): void {
     const d = this.d;
     for (let i = 0; i < this.n; i++) {
       const o = i * P;
       d[o + 8] -= dt;
-      if (d[o + 8] <= 0) { this.n--; d.copyWithin(o, this.n * P, this.n * P + P); this.g[i] = this.g[this.n]; i--; continue; }
+      if (d[o + 8] <= 0) { this.n--; d.copyWithin(o, this.n * P, this.n * P + P); this.g[i] = this.g[this.n]; this.seed[i] = this.seed[this.n]; i--; continue; }
       const drag = Math.exp(-dt * (this.g[i] > 0 ? 0.4 : 1.4));
       d[o + 3] *= drag; d[o + 5] *= drag; d[o + 4] = d[o + 4] * drag - this.g[i] * dt;
       d[o] += d[o + 3] * dt; d[o + 1] += d[o + 4] * dt; d[o + 2] += d[o + 5] * dt;
       if (d[o + 1] < 0.08) { d[o + 1] = 0.08; d[o + 3] *= 0.6; d[o + 5] *= 0.6; d[o + 4] = Math.abs(d[o + 4]) * 0.25; }
       d[o + 6] += d[o + 7] * dt;
       const t = d[o + 8] / d[o + 9], glow = d[o + 13] < 0 ? 1 : 0, al = Math.abs(d[o + 13]) * Math.min(1, t * (glow ? 2.2 : 1.7)) * Math.min(1, (1 - t) * 14 + 0.25);
-      this.batch.put(d[o], d[o + 1], d[o + 2], d[o + 6], d[o + 10], d[o + 11], d[o + 12], al, glow, glow && d[o + 6] < 0.45 ? 1 : 0, (i % 7) + d[o + 9] * 9 + t * 0.6, 0);
+      this.batch.put(d[o], d[o + 1], d[o + 2], d[o + 6], d[o + 10], d[o + 11], d[o + 12], al, glow, glow && d[o + 6] < 0.45 ? 1 : 0, this.seed[i] + t * 0.6, this.seed[i]);
     }
     this.batch.flush();
   }
@@ -128,7 +143,7 @@ export class Beams {
   reset(): void { this.list.length = 0; }
   update(dt: number): void {
     for (const l of this.list) { l[10] -= dt; if (l[10] > 0) this.batch.put(l[0], l[1], l[2], l[6], l[3], l[4], l[5], 0, l[7], l[8], l[9], l[10] / l[11]); }
-    this.list = this.list.filter((l) => l[10] > 0);
+    if (this.list.some((l) => l[10] <= 0)) this.list = this.list.filter((l) => l[10] > 0);
     this.batch.flush();
   }
 }
@@ -155,7 +170,7 @@ export class Marks {
   reset(): void { this.fades.length = 0; }
   update(dt: number): void {
     for (const f of this.fades) { f[6] -= dt; const t = f[6] / f[7]; if (t > 0) this.put(f[0], f[1], f[2] * (1 - t * t), 3, f[3], f[4], f[5], t); }
-    this.fades = this.fades.filter((f) => f[6] > 0);
+    if (this.fades.some((f) => f[6] <= 0)) this.fades = this.fades.filter((f) => f[6] > 0);
     this.batch.flush();
   }
 }
@@ -165,6 +180,9 @@ export class Debris {
   readonly mesh: THREE.InstancedMesh;
   private b: { p: THREE.Vector3; v: THREE.Vector3; r: THREE.Euler; s: number; t: number; rest: boolean; long: number }[] = [];
   private at = 0;
+  private moving = false;
+  /** true for the one frame in which the last piece came to rest */
+  settled = false;
   private o = new THREE.Object3D();
   private c = new THREE.Color();
   constructor(readonly cap = 420) {
@@ -190,6 +208,7 @@ export class Debris {
       if (d.p.y < d.s * 0.3) { d.p.y = d.s * 0.3; d.v.multiplyScalar(0.5); d.v.y = Math.abs(d.v.y) * 0.5; if (d.v.length() < 0.6 || d.t > 6) d.rest = true; }
       this.o.position.copy(d.p); this.o.rotation.copy(d.r); this.o.scale.set(d.s * d.long, d.s, d.s); this.o.updateMatrix(); this.mesh.setMatrixAt(i, this.o.matrix);
     });
+    this.settled = this.moving && !moved; this.moving = moved;
     if (moved) this.mesh.instanceMatrix.needsUpdate = true;
   }
 }

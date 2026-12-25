@@ -47,6 +47,7 @@ export function patch<T extends THREE.Material>(mat: T, h: Hooks): T {
       .replace('#include <color_fragment>', `#include <color_fragment>\n${h.color ?? ''}`)
       .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
         { vec3 lm = texture2D(uLight, vec2(vWorld.x / ${SPAN.toFixed(1)} + 0.5, 0.5 - vWorld.z / ${SPAN.toFixed(1)})).rgb;
+          lm /= 1.0 + 0.45 * max(0.0, max(lm.r, max(lm.g, lm.b)) - 0.8); // ten fires are not ten times as bright
           totalEmissiveRadiance += diffuseColor.rgb * lm * ${(h.lamp ?? 2.7).toFixed(2)} * exp(-max(vWorld.y, 0.0) * 0.13); }
         ${h.glow ?? ''}`);
   };
@@ -96,6 +97,18 @@ export class Builder {
     n.computeVertexNormals();
     this.pos.push(...(n.attributes.position.array as Float32Array)); this.nor.push(...(n.attributes.normal.array as Float32Array));
     for (let i = 0; i < n.attributes.position.count; i++) { this.col.push(...col); if (this.extSize) this.ext.push(...ext); }
+  }
+  /** the same mesh with shared corners, a third fewer to work out; only for meshes made purely of quads */
+  indexed(): THREE.BufferGeometry {
+    const g = this.geometry(), n = this.pos.length / 18, index: number[] = [];
+    for (const [k, a] of Object.entries(g.attributes)) {
+      const w = a.itemSize, from = a.array, to = new Float32Array(n * 4 * w);
+      for (let q = 0; q < n; q++) [0, 1, 2, 5].forEach((c, i) => { for (let j = 0; j < w; j++) to[(q * 4 + i) * w + j] = from[(q * 6 + c) * w + j]; });
+      g.setAttribute(k, new THREE.BufferAttribute(to, w));
+    }
+    for (let q = 0; q < n; q++) index.push(q * 4, q * 4 + 1, q * 4 + 2, q * 4, q * 4 + 2, q * 4 + 3);
+    g.setIndex(index);
+    return g;
   }
   geometry(): THREE.BufferGeometry {
     const g = new THREE.BufferGeometry();
