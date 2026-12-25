@@ -3,59 +3,48 @@ name: CI/CD
 on:
   push:
     branches: [master]
+  pull_request:
   workflow_dispatch:
 
-env:
-  NODE_VERSION: 20
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test:
+  rules:
     runs-on: ubuntu-latest
-
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-
+        with: { node-version: 22, cache: npm }
       - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm test
 
-      - name: Install Playwright browsers
-        run: npx playwright install chromium
-
-      - name: Run TypeScript type check
-        run: npx tsc --noEmit
-
-      - name: Build
-        run: npm run build
-
-      - name: Start preview server for mobile tests
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: npx playwright-core install --with-deps chromium
+      - run: npm run build
+      - name: Serve the build at its real address
         run: |
-          npx vite preview --host 0.0.0.0 --port 5173 &
-          sleep 3
-          curl -s -o /dev/null -w "%{http_code}" http://localhost:5173/
+          npm run preview > preview.log 2>&1 &
+          for i in $(seq 20); do curl -fs http://localhost:5173/zombie-sim/ | grep -q 'id="view"' && exit 0; sleep 1; done
+          cat preview.log; exit 1
+      - run: npm run test:browser
+        env:
+          BASE: http://localhost:5173/zombie-sim/
 
-      - name: Run all tests including mobile viewport
-        run: npm run test:coverage
-
-      - name: Upload coverage to GitHub
-        uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: coverage-report
-          path: coverage/
-          retention-days: 7
-
-      - name: Report test results
-        if: always()
-        run: |
-          echo "## Test Results" >> $GITHUB_STEP_SUMMARY
-          npx vitest run --reporter=verbose 2>&1 | grep -E "Tests |Test Files|✓|×" | tail -20 >> $GITHUB_STEP_SUMMARY || echo "Tests completed" >> $GITHUB_STEP_SUMMARY
-
-  build-and-deploy:
-    needs: test
+  deploy:
+    if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
+    needs: [rules, browser]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -64,32 +53,17 @@ jobs:
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
-
     concurrency:
       group: pages
       cancel-in-progress: true
-
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-
+        with: { node-version: 22, cache: npm }
       - run: npm ci
-
-      - name: Build
-        run: npm run build
-
-      - name: Setup Pages
-        uses: actions/configure-pages@v5
-
-      - name: Upload artifact
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: dist
-
-      - name: Deploy to Pages
-        id: deployment
+      - run: npm run build
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with: { path: dist }
+      - id: deployment
         uses: actions/deploy-pages@v4

@@ -1,754 +1,457 @@
-// Main Entry — game loop, UI, chart, event system, notifications, milestones
+import '@fontsource/overpass/latin-600.css';
+import '@fontsource/overpass/latin-800.css';
+import '@fontsource/overpass/latin-900.css';
+import './style.css';
+import { TIERS, View, type Hover, type Tier } from './render/view';
+import { COST, DT, GAME_LENGTH, HOURS, Kind, Sim, type Level, type Side, type ToolId } from './sim/sim';
+import { Commander } from './sim/commander';
+import { Audio } from './audio';
+import { ICON } from './ui/icons';
+import { COMMAND_TOOLS, PLAGUE_TOOLS, TOOL, who } from './ui/text';
 
-import * as THREE from 'three';
-import { Simulation } from './simulation';
-import { Renderer3D } from './renderer';
+const $ = <T extends HTMLElement = HTMLElement>(s: string): T => document.querySelector<T>(s)!;
+const query = new URLSearchParams(location.search);
+const canvas = $<HTMLCanvasElement>('#view');
+let touch = matchMedia('(pointer: coarse)').matches;
+document.body.classList.toggle('touch', touch);
 
-const container = document.getElementById('three-container')!;
-const sim = new Simulation();
-const renderer = new Renderer3D(container);
-renderer.buildCity(sim.state);
+function chooseTier(): Tier {
+  const asked = query.get('q') ?? localStorage.getItem('zs-tier');
+  if (asked === 'low' || asked === 'mid' || asked === 'high') return TIERS[asked];
+  const cores = navigator.hardwareConcurrency || 4;
+  return touch ? (cores >= 6 ? TIERS.mid : TIERS.low) : cores >= 8 ? TIERS.high : TIERS.mid;
+}
+const view = new View(canvas, chooseTier());
+const audio = new Audio();
+view.calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-// ─── DOM ───
-const statDay = document.getElementById('stat-day')!;
-const statTime = document.getElementById('stat-time')!;
-const statCiv = document.getElementById('stat-civilians')!;
-const statZom = document.getElementById('stat-zombies')!;
-const statMil = document.getElementById('stat-military')!;
-const statDead = document.getElementById('stat-dead')!;
-const statFood = document.getElementById('stat-food')!;
-const statAmmo = document.getElementById('stat-ammo')!;
-const statChaos = document.getElementById('stat-chaos')!;
-const statStarving = document.getElementById('stat-starving')!;
-const statStarved = document.getElementById('stat-starved')!;
-const statTurned = document.getElementById('stat-turned')!;
-const statKilled = document.getElementById('stat-killed')!;
-const speedSlider = document.getElementById('speed-slider') as HTMLInputElement;
-const speedDisplay = document.getElementById('speed-display')!;
-const btnPause = document.getElementById('btn-pause')!;
-const btnReset = document.getElementById('btn-reset')!;
-const btnCamera = document.getElementById('btn-camera')!;
-const eventList = document.getElementById('event-list')!;
-let notificationContainer: HTMLElement;
-let dangerOverlay: HTMLElement;
-let firstInfectionFlash: HTMLElement;
-let entityPopup: HTMLElement;
-let gameOverDiv: HTMLElement;
-let legendPanel: HTMLElement;
-
+let sim: Sim;
+let boss: Commander | null = null;
+let playing = false;
 let paused = false;
 let speed = 1;
-let cameraMode: 'orbit' | 'top' | 'close' = 'orbit';
-let lastProcessedEvents = new Set<string>();
-let legendVisible = true;
-let legendTimer = 0;
+let seed = Number(query.get('city')) || 1 + Math.floor(Math.random() * 99999);
+let tool: ToolId | null = null;
+let squad: number | null = null;
+let person: number | null = null;
+let driving: number | null = null;
+let drivenKind = -1;
+const pointer = { x: innerWidth / 2, y: innerHeight / 2, down: false };
+let tapped = false;
+let planted: { x: number; z: number } | null = null; // touch: where the tool will go once confirmed
+let newsSeen = 0;
+let step = 0; // coach
 
-// ─── Event log append-only tracking ───
-let lastEventCount = 0;
+// ---------- starting and stopping ----------
 
-// ─── Slow-motion tracking ───
-let slowMoActive = false;
-let slowMoTimer = 0;
-const SLOW_MO_DURATION = 3;
-const SLOW_MO_FACTOR = 0.3;
-let firstInfectionShown = false;
-let slowMoRestoreSpeed = 1;
+function level(): Level { return ($<HTMLInputElement>('#level input:checked')?.value ?? 'hard') as Level; }
 
-// ─── Auto-camera tracking ───
-let autoCamTarget: { x: number; z: number } | null = null;
-let autoCamTimer = 0;
-let autoCamZoom = 0;
-const autoCamDuration = 4;
-
-// ─── Milestone tracking ───
-let milestonesShown = new Set<string>();
-let lastZombieCount = 0;
-let lastCivilianCount = 400;
-let lastSurvivalDay = 0;
-
-// ─── Click-to-inspect ───
-let selectedEntityId: number | null = null;
-
-// ─── Add game over overlay ───
-gameOverDiv = document.createElement('div');
-gameOverDiv.id = 'gameover';
-gameOverDiv.innerHTML = '<div class="gameover-box"></div>';
-document.getElementById('ui-overlay')!.appendChild(gameOverDiv);
-
-// ─── Add danger overlay ───
-dangerOverlay = document.createElement('div');
-dangerOverlay.id = 'danger-overlay';
-document.getElementById('ui-overlay')!.appendChild(dangerOverlay);
-
-// ─── Add notification container ───
-notificationContainer = document.createElement('div');
-notificationContainer.id = 'notification-container';
-document.getElementById('ui-overlay')!.appendChild(notificationContainer);
-
-// ─── Add first infection flash ───
-firstInfectionFlash = document.createElement('div');
-firstInfectionFlash.id = 'first-infection-flash';
-firstInfectionFlash.innerHTML = '<div class="first-infection-text">⚠ FIRST INFECTION ⚠</div>';
-document.getElementById('ui-overlay')!.appendChild(firstInfectionFlash);
-
-// ─── Add entity info popup ───
-entityPopup = document.createElement('div');
-entityPopup.id = 'entity-popup';
-document.getElementById('ui-overlay')!.appendChild(entityPopup);
-
-// ─── Add dramatic popup overlay ───
-const dramaticPopup = document.createElement('div');
-dramaticPopup.id = 'dramatic-popup';
-document.getElementById('ui-overlay')!.appendChild(dramaticPopup);
-
-// Dramatic popup state
-let dramaticPopupTimeout: ReturnType<typeof setTimeout> | null = null;
-let shownDramatic = new Set<string>();
-
-function showDramaticPopup(text: string, color: string, duration: number = 3): void {
-  const popup = document.getElementById('dramatic-popup')!;
-  popup.textContent = text;
-  popup.style.color = color;
-  popup.style.textShadow = `0 0 40px ${color}66, 0 0 80px ${color}33, 2px 2px 4px rgba(0,0,0,0.8)`;
-  popup.style.animation = 'none';
-  // Force reflow
-  void popup.offsetWidth;
-  popup.style.animation = `dramaticIn ${duration}s ease-out forwards`;
-  popup.style.opacity = '1';
-
-  if (dramaticPopupTimeout) {
-    clearTimeout(dramaticPopupTimeout);
-  }
-  dramaticPopupTimeout = setTimeout(() => {
-    popup.style.opacity = '0';
-  }, duration * 1000);
+function backdrop(): void {
+  playing = false; paused = false; speed = 1;
+  sim = new Sim({ seed, level: 'hard', side: 'watch' });
+  boss = new Commander(sim);
+  for (let k = 0; k < 1500; k++) { boss.update(); sim.step(); sim.fx.length = 0; }
+  view.rig.follow = null; view.rig.jump(0, 0, 150); view.rig.dist = 96;
+  view.load(sim);
+  $('#where').textContent = `${sim.city.name}, population ${sim.count.start}`;
+  $<HTMLInputElement>('#seed').value = String(seed);
+  $('#menu').hidden = false; $('#hud').hidden = true; $('#pins').innerHTML = '';
 }
 
-// Dramatic popup CSS keyframes
-const dramaticStyle = document.createElement('style');
-dramaticStyle.textContent = `
-  @keyframes dramaticIn {
-    0% { transform: translate(-50%, -50%) scale(0.3); opacity: 0; }
-    15% { transform: translate(-50%, -50%) scale(1.15); opacity: 1; }
-    25% { transform: translate(-50%, -50%) scale(1.0); opacity: 1; }
-    70% { transform: translate(-50%, -50%) scale(1.0); opacity: 1; }
-    100% { transform: translate(-50%, -50%) scale(1.5); opacity: 0; }
-  }
-`;
-document.head.appendChild(dramaticStyle);
-
-// Process DRAMATIC events from the simulation
-let lastDramaticEventIndex = 0;
-function processDramaticPopups(sim: Simulation): void {
-  const events = sim.state.events;
-  for (let i = lastDramaticEventIndex; i < events.length; i++) {
-    const ev = events[i];
-    if (ev.text.startsWith('DRAMATIC:')) {
-      const msg = ev.text.slice(9);
-      if (!shownDramatic.has(msg)) {
-        shownDramatic.add(msg);
-        const colors: Record<string, string> = {
-          '⭐ THE HERO HAS FALLEN': '#ffd700',
-          '👑 ALPHA ZOMBIE ELIMINATED': '#ff3333',
-        };
-        const color = colors[msg] || '#ff3333';
-        showDramaticPopup(msg, color, 3);
-      }
-    }
-  }
-  lastDramaticEventIndex = events.length;
-
-  // Also check horde thresholds directly
-  const stats = sim.state.stats;
-  const hordeThresholds = [25, 50, 100, 200, 300];
-  for (const t of hordeThresholds) {
-    const key = `horde-${t}`;
-    if (stats.zombies >= t && !shownDramatic.has(key)) {
-      shownDramatic.add(key);
-      showDramaticPopup(`💀 ${t} ZOMBIES`, '#ff3333', 3);
-    }
-  }
+function start(side: Side): void {
+  audio.wake();
+  sim = new Sim({ seed, level: level(), side });
+  boss = side === 'command' ? null : new Commander(sim);
+  playing = true; paused = false; speed = 1; tool = squad = person = driving = null; planted = null; newsSeen = 0; step = side === 'watch' ? 99 : 0;
+  history.replaceState(null, '', `${location.pathname}?city=${seed}${query.get('q') ? `&q=${query.get('q')}` : ''}`);
+  view.load(sim);
+  $('#menu').hidden = true; $('#hud').hidden = false; $('#news').innerHTML = ''; $('#pins').innerHTML = '';
+  document.body.classList.remove('driving'); $('#hands').hidden = true;
+  $('#buttons #b-lock').hidden = side !== 'command'; $('#tools').hidden = side === 'watch';
+  $('#money-name').textContent = side === 'plague' ? 'biomass' : 'supplies';
+  buildTools(side); buildRoad(); refreshButtons();
+  const first = sim.news[0];
+  view.rig.jump(first.x ?? 0, first.z ?? 0, 180); view.rig.dist = touch ? 92 : 78;
+  sync(true);
 }
 
-// ─── Add legend panel ───
-legendPanel = document.createElement('div');
-legendPanel.id = 'legend-panel';
-legendPanel.innerHTML = `
-  <div class="legend-close" id="legend-close">✕</div>
-  <div class="legend-item"><span class="legend-icon legend-civ"></span> Civilian (blue)</div>
-  <div class="legend-item"><span class="legend-icon legend-zom"></span> Zombie (green)</div>
-  <div class="legend-item"><span class="legend-icon legend-mil"></span> Military (red)</div>
-  <div class="legend-item"><span class="legend-icon legend-starve"></span> Starving (orange ▲)</div>
-  <div class="legend-item"><span class="legend-icon legend-noammo"></span> Out of Ammo (🚫)</div>
-  <div class="legend-item"><span class="legend-icon legend-hero">⭐</span> Hero Civilian (golden star)</div>
-  <div class="legend-item"><span class="legend-icon legend-alpha">👑</span> Alpha Zombie (red crown)</div>
-  <div class="legend-item"><span class="legend-icon legend-crate">📦</span> Supply Crate (wooden box + parachute)</div>
-  <div class="legend-hint">Press L to hide</div>
-  <div class="legend-buildings-title">🏢 BUILDING OCCUPANCY:</div>
-  <div class="legend-item"><span class="legend-block legend-occ"></span> People inside (blue dots)</div>
-  <div class="legend-buildings-title">🏢 BUILDING TYPES:</div>
-  <div class="legend-item"><span class="legend-block block-shop"></span> Shop = Food</div>
-  <div class="legend-item"><span class="legend-block block-office"></span> Office = Food (low)</div>
-  <div class="legend-item"><span class="legend-block block-house"></span> House = Shelter</div>
-  <div class="legend-item"><span class="legend-block block-warehouse"></span> Warehouse = Ammo + Food</div>
-  <div class="legend-item"><span class="legend-block block-police"></span> Police = Ammo (high)</div>
-  <div class="legend-hint"></div>
-`;
-document.getElementById('ui-overlay')!.appendChild(legendPanel);
-legendPanel.classList.add('visible');
+function buildTools(side: Side): void {
+  $('#signs').innerHTML = (side === 'plague' ? PLAGUE_TOOLS : COMMAND_TOOLS).map((t, i) => `<button class="tool ${t}" data-tool="${t}" aria-pressed="false" title="${TOOL[t].about}"><kbd>${i + 1}</kbd>${ICON[t]}${TOOL[t].name}<span class="cost">${COST[t]}</span></button>`).join('');
+  document.querySelectorAll<HTMLButtonElement>('.tool').forEach((b) => b.addEventListener('click', () => { audio.wake(); setTool(tool === b.dataset.tool ? null : (b.dataset.tool as ToolId)); b.blur(); }));
+}
+function buildRoad(): void {
+  document.querySelectorAll('#road .due').forEach((e) => e.remove());
+  for (const s of sim.surges) { const e = document.createElement('i'); e.className = 'due'; e.style.left = `${(s.at / GAME_LENGTH) * 100}%`; $('#road').append(e); }
+}
 
-// Legend close button
-document.addEventListener('click', (e) => {
-  const target = e.target as HTMLElement;
-  if (target.id === 'legend-close') {
-    legendPanel.classList.remove('visible');
-    legendVisible = false;
+// ---------- choosing ----------
+
+function setTool(t: ToolId | null): void {
+  tool = t; planted = null; tapped = false;
+  if (t) { squad = null; person = null; audio.play('tap'); if (touch) planted = view.ground(innerWidth / 2, innerHeight * 0.45); }
+  canvas.classList.toggle('placing', !!t);
+  sync(true);
+}
+function use(x: number, z: number, keep = false): void {
+  if (!tool) return;
+  const bad = sim.problem(tool, x, z);
+  if (bad) { audio.play('no'); flash(bad); return; }
+  if (tool === 'rifle' || tool === 'flame' || tool === 'medic') sim.send({ t: 'squad', type: tool, x, z }); else sim.send({ t: tool, x, z });
+  audio.play('place');
+  coachDid(tool);
+  if (!keep) setTool(null);
+  if (paused) obeyNow();
+}
+/** orders given while paused show up straight away */
+function obeyNow(): void { sim.step(); }
+
+let flashText = '', flashUntil = 0;
+function flash(t: string): void { flashText = t; flashUntil = performance.now() + 1600; sync(true); }
+
+function selectAt(px: number, py: number, order: boolean): void {
+  const i = view.pick(sim, px, py, touch ? 34 : 24), g = view.ground(px, py);
+  if (i >= 0 && !order) {
+    if (sim.kind[i] === Kind.Sol && sim.squad[i] && sim.side === 'command') { squad = sim.squad[i]; person = sim.uid[i]; audio.play('tap'); sync(true); return; }
+    if (squad === null || sim.side !== 'command' || sim.kind[i] !== Kind.Zom) { person = sim.uid[i]; squad = null; audio.play('tap'); sync(true); return; }
   }
-});
-
-// ─── Add keyframe styles ───
-const styleSheet = document.createElement('style');
-styleSheet.textContent = `
-  @keyframes pulse { 0%,100% { transform: scale(1); } 50% { transform: scale(1.05); } }
-  @keyframes flashText { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.3; transform: scale(1.05); } }
-  @keyframes statPulse { 0% { transform: scale(1.2); } 100% { transform: scale(1); } }
-  @keyframes dangerPulse { 0%,100% { opacity: 0.6; } 50% { opacity: 1; } }
-  @keyframes slideIn { from { transform: translateX(120%); opacity: 0; } to { transform: translateX(0); opacity: 1; } }
-  @keyframes fadeOut { from { opacity: 1; } to { opacity: 0; } }
-  @keyframes gameOverAppear { from { transform: scale(0.5); opacity: 0; } to { transform: scale(1); opacity: 1; } }
-  @keyframes eventFadeIn { from { opacity: 0; transform: translateX(-10px); } to { opacity: 1; transform: translateX(0); } }
-  @keyframes chaosPulse { 0%,100% { opacity: 0.3; } 50% { opacity: 0.8; } }
-  @keyframes scrollText {
-    0% { transform: translateX(100%); }
-    100% { transform: translateX(-100%); }
-  }
-`;
-document.head.appendChild(styleSheet);
-
-// ─── Chart ───
-const chartCanvas = document.getElementById('pop-chart') as HTMLCanvasElement;
-const chartCtx = chartCanvas.getContext('2d')!;
-const CHART_W = chartCanvas.width;
-const CHART_H = chartCanvas.height;
-
-function drawChart(): void {
-  const hist = sim.history;
-  chartCtx.fillStyle = 'rgba(0,0,0,0.3)';
-  chartCtx.fillRect(0, 0, CHART_W, CHART_H);
-
-  if (hist.length < 2) {
-    chartCtx.fillStyle = '#444';
-    chartCtx.font = '10px sans-serif';
-    chartCtx.textAlign = 'center';
-    chartCtx.fillText('Population Over Time', CHART_W / 2, CHART_H / 2);
+  if (squad !== null && g) {
+    sim.send({ t: 'move', squad, x: g.x, z: g.z }); audio.play('tap'); coachDid('move');
+    if (paused) obeyNow();
     return;
   }
-
-  let maxPop = 1;
-  for (const h of hist) {
-    const total = Math.max(h.civilians, h.zombies) + h.military;
-    if (total > maxPop) maxPop = total;
+  if (g) {
+    const s = sim.side === 'command' ? sim.squads.find((q) => Math.hypot(q.x - g.x, q.z - g.z) < 4) : undefined;
+    if (s) { squad = s.id; person = null; audio.play('tap'); sync(true); return; }
+    const zone = sim.side === 'command' ? sim.evacs.find((e) => Math.hypot(e.x - g.x, e.z - g.z) < 6.5) : undefined;
+    zoneId = zone?.id ?? null;
   }
+  person = null; sync(true);
+}
+let zoneId: number | null = null;
 
-  chartCtx.strokeStyle = 'rgba(255,255,255,0.04)';
-  chartCtx.lineWidth = 1;
-  for (let i = 0; i < 4; i++) {
-    const y = (CHART_H / 4) * i;
-    chartCtx.beginPath(); chartCtx.moveTo(0, y); chartCtx.lineTo(CHART_W, y); chartCtx.stroke();
+function drive(uid: number | null): void {
+  driving = uid; tool = null; squad = null; zoneId = null; planted = null;
+  document.body.classList.toggle('driving', uid !== null); $('#hands').hidden = uid === null; canvas.classList.remove('placing');
+  if (uid === null) { view.rig.follow = null; view.rig.dist = 70; sim.send({ t: 'release' }); person = null; } else {
+    person = uid; const i = sim.indexOf(uid); drivenKind = -1; view.rig.follow = { x: sim.x[i], z: sim.z[i] }; view.rig.dist = 24; view.rig.tilt = -0.02; audio.play('good');
   }
-
-  const drawLine = (data: number[], color: string, fill = false) => {
-    if (data.length < 2) return;
-    const margin = { top: 8, bottom: 12, left: 8, right: 8 };
-    const w = CHART_W - margin.left - margin.right;
-    const h = CHART_H - margin.top - margin.bottom;
-
-    chartCtx.strokeStyle = color;
-    chartCtx.lineWidth = 2;
-    chartCtx.beginPath();
-    for (let i = 0; i < data.length; i++) {
-      const x = margin.left + (i / (data.length - 1)) * w;
-      const y = margin.top + h - (data[i] / maxPop) * h;
-      if (i === 0) chartCtx.moveTo(x, y);
-      else chartCtx.lineTo(x, y);
-    }
-    chartCtx.stroke();
-
-    if (fill && data.length > 1) {
-      chartCtx.fillStyle = color + '25';
-      chartCtx.beginPath();
-      const fx = margin.left;
-      const fy = margin.top + h;
-      chartCtx.moveTo(fx, fy);
-      for (let i = 0; i < data.length; i++) {
-        const x = margin.left + (i / (data.length - 1)) * w;
-        const y = margin.top + h - (data[i] / maxPop) * h;
-        chartCtx.lineTo(x, y);
-      }
-      chartCtx.lineTo(margin.left + w, fy);
-      chartCtx.closePath();
-      chartCtx.fill();
-    }
-  };
-
-  drawLine(hist.map(h => h.zombies), '#33ff33', true);
-  drawLine(hist.map(h => h.civilians), '#4499ff', true);
-  drawLine(hist.map(h => h.military), '#ff3333', false);
-
-  chartCtx.fillStyle = '#4499ff';
-  chartCtx.font = '8px monospace';
-  chartCtx.textAlign = 'left';
-  chartCtx.fillText('Civ', 10, 10);
-  chartCtx.fillStyle = '#33ff33';
-  chartCtx.fillText('Zom', 10, 20);
-  chartCtx.fillStyle = '#ff3333';
-  chartCtx.fillText('Mil', 10, 30);
-  chartCtx.fillStyle = '#555';
-  chartCtx.textAlign = 'right';
-  chartCtx.fillText(`Day ${sim.state.day}`, CHART_W - 10, CHART_H - 4);
+  sync(true);
 }
 
-// ─── Events ───
-function updateEvents(): void {
-  const events = sim.getRecentEvents(100);
-  // Only append NEW events
-  for (let i = lastEventCount; i < events.length; i++) {
-    const ev = events[i];
-    const div = document.createElement('div');
-    div.className = `event-entry ${ev.type}`;
-    div.textContent = `[D${ev.day}] ${ev.text}`;
-    eventList.appendChild(div);
+// ---------- pointer, touch and keys ----------
+
+const fingers = new Map<number, { x: number; y: number }>();
+let moved = 0, button = 0, pinch = 0, twist = 0, held = false;
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+canvas.addEventListener('pointerdown', (e) => {
+  audio.wake();
+  if (e.pointerType === 'touch' !== touch) { touch = e.pointerType === 'touch'; document.body.classList.toggle('touch', touch); }
+  try { canvas.setPointerCapture(e.pointerId); } catch { /* pointer already gone */ }
+  fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  pointer.x = e.clientX; pointer.y = e.clientY; button = e.button; moved = 0; held = true;
+  if (fingers.size === 2) { const [a, b] = [...fingers.values()]; pinch = Math.hypot(a.x - b.x, a.y - b.y); twist = Math.atan2(b.y - a.y, b.x - a.x); moved = 99; }
+});
+canvas.addEventListener('pointermove', (e) => {
+  const f = fingers.get(e.pointerId);
+  pointer.x = e.clientX; pointer.y = e.clientY;
+  if (!f) return;
+  const dx = e.clientX - f.x, dy = e.clientY - f.y;
+  f.x = e.clientX; f.y = e.clientY; moved += Math.abs(dx) + Math.abs(dy);
+  if (fingers.size === 2) {
+    const [a, b] = [...fingers.values()], d = Math.hypot(a.x - b.x, a.y - b.y), t = Math.atan2(b.y - a.y, b.x - a.x);
+    view.rig.zoom(pinch / Math.max(20, d), view.ground((a.x + b.x) / 2, (a.y + b.y) / 2));
+    let dt = t - twist; if (dt > Math.PI) dt -= Math.PI * 2; if (dt < -Math.PI) dt += Math.PI * 2;
+    view.rig.yaw += dt; pinch = d; twist = t;
+    if (driving === null) view.rig.pan(dx / 2, dy / 2, innerHeight);
+    return;
   }
-  lastEventCount = events.length;
-  // Auto-scroll to bottom for new events
-  eventList.scrollTop = eventList.scrollHeight;
+  if (moved < 7) return;
+  if (driving !== null) { if (button !== 0 || touch) { view.rig.yaw -= dx * 0.006; view.rig.tilt += dy * 0.003; } return; }
+  canvas.classList.add('dragging');
+  if (button === 0) view.rig.pan(dx, dy, innerHeight); else { view.rig.yaw -= dx * 0.006; view.rig.tilt += dy * 0.004; }
+});
+const lift = (e: PointerEvent): void => {
+  if (!fingers.delete(e.pointerId)) return;
+  held = false; canvas.classList.remove('dragging');
+  if (e.type === 'pointercancel' || moved >= 7 || !playing || fingers.size || driving !== null) return;
+  const g = view.ground(e.clientX, e.clientY);
+  if (e.button === 2) { if (tool) setTool(null); else selectAt(e.clientX, e.clientY, true); return; }
+  if (tool && g) {
+    if (!touch) use(g.x, g.z, e.shiftKey);
+    else if (planted && tapped && Math.hypot(planted.x - g.x, planted.z - g.z) < view.rig.dist * 0.04) use(planted.x, planted.z);
+    else { planted = g; tapped = true; sync(true); }
+    return;
+  }
+  selectAt(e.clientX, e.clientY, false);
+};
+canvas.addEventListener('pointerup', lift);
+canvas.addEventListener('pointercancel', lift);
+canvas.addEventListener('wheel', (e) => { e.preventDefault(); if (!playing) return; if (e.shiftKey) view.rig.yaw += e.deltaX * 0.003 || e.deltaY * 0.003; else view.rig.zoom(Math.exp(Math.max(-80, Math.min(80, e.deltaY)) * (e.ctrlKey ? 0.012 : 0.0028)), view.ground(e.clientX, e.clientY)); }, { passive: false });
+
+const keys = new Set<string>();
+const SPEEDS = [1, 2, 4];
+addEventListener('keydown', (e) => {
+  if (!playing || (e.target as HTMLElement).tagName === 'INPUT' || $<HTMLDialogElement>('#end').open) return;
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  if ([' ', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Tab'].includes(k)) e.preventDefault();
+  if ($<HTMLDialogElement>('#paused').open) return;
+  keys.add(e.code); audio.wake();
+  if (e.repeat) return;
+  if (k === 'Escape') { if (driving !== null) drive(null); else if (tool) setTool(null); else if (squad !== null || person !== null) { squad = person = zoneId = null; sync(true); } else menu(); return; }
+  if (driving !== null) { if (k === 'f') drive(null); return; }
+  if (/^[1-9]$/.test(k) && sim.side !== 'watch') { const t = (sim.side === 'plague' ? PLAGUE_TOOLS : COMMAND_TOOLS)[Number(k) - 1]; if (t) setTool(tool === t ? null : t); }
+  else if (k === ' ') togglePause();
+  else if (k === '.') setSpeed(1); else if (k === ',') setSpeed(-1);
+  else if (k === 'l' && sim.side === 'command') lockdown();
+  else if (k === 'm') { audio.mute(!audio.muted); refreshButtons(); }
+  else if (k === 'f' && person !== null) drive(person);
+  else if (k === 'Tab' && sim.squads.length && sim.side === 'command') { const at = sim.squads.findIndex((s) => s.id === squad), s = sim.squads[(at + 1) % sim.squads.length]; setTool(null); squad = s.id; person = null; const m = s.members[0]; view.rig.look(m === undefined ? s.x : sim.x[m], m === undefined ? s.z : sim.z[m]); sync(true); }
+});
+addEventListener('keyup', (e) => keys.delete(e.code));
+addEventListener('blur', () => keys.clear());
+addEventListener('resize', () => view.resize(innerWidth, innerHeight));
+document.addEventListener('visibilitychange', () => { if (document.hidden && playing && !sim.over && !paused) togglePause(); });
+
+// on-screen stick
+const stick = { x: 0, y: 0, act: false, run: true };
+const pad = $('#stick'), knob = $('#stick i');
+const aim = (e: PointerEvent): void => { const r = pad.getBoundingClientRect(); let x = (e.clientX - r.left) / r.width * 2 - 1, y = (e.clientY - r.top) / r.height * 2 - 1; const l = Math.hypot(x, y); if (l > 1) { x /= l; y /= l; } stick.x = x; stick.y = y; knob.style.transform = `translate(${x * 42}px, ${y * 42}px)`; };
+pad.addEventListener('pointerdown', (e) => { pad.setPointerCapture(e.pointerId); aim(e); });
+pad.addEventListener('pointermove', (e) => { if (pad.hasPointerCapture(e.pointerId)) aim(e); });
+for (const t of ['pointerup', 'pointercancel']) pad.addEventListener(t, () => { stick.x = stick.y = 0; knob.style.transform = ''; });
+$('#act').addEventListener('pointerdown', () => { stick.act = true; }); for (const t of ['pointerup', 'pointercancel', 'pointerleave']) $('#act').addEventListener(t, () => { stick.act = false; });
+$('#run').addEventListener('click', () => { stick.run = !stick.run; $('#run').setAttribute('aria-pressed', String(stick.run)); });
+$('#letgo').addEventListener('click', () => drive(null));
+
+function steer(): void {
+  if (driving === null) return;
+  const i = sim.indexOf(driving);
+  if (i < 0) { drive(null); flash('They are gone.'); return; }
+  if (drivenKind !== sim.kind[i]) {
+    if (drivenKind >= 0) { audio.play('shriek', 0.6); flash('You have turned.'); }
+    drivenKind = sim.kind[i];
+    const act = touch ? 'the red button' : 'click';
+    $('#hands-help').textContent = drivenKind === Kind.Zom ? `Get close to bite. Use ${act} to batter doors.` : drivenKind === Kind.Sol ? touch ? 'Hold the red button to fire at the nearest infected.' : 'Aim with the mouse and hold the button to fire.' : `Stay alive. Use ${act} at a door to hide or leave.`;
+    $('#act').textContent = drivenKind === Kind.Zom ? 'Claw' : drivenKind === Kind.Sol ? 'Fire' : 'Door';
+  }
+  let x = stick.x, y = stick.y;
+  if (keys.has('KeyW') || keys.has('ArrowUp')) y -= 1; if (keys.has('KeyS') || keys.has('ArrowDown')) y += 1;
+  if (keys.has('KeyA') || keys.has('ArrowLeft')) x -= 1; if (keys.has('KeyD') || keys.has('ArrowRight')) x += 1;
+  const s = Math.sin(view.rig.heading), c = Math.cos(view.rig.heading);
+  const mx = x * c + y * s, mz = -x * s + y * c;
+  let ax = sim.x[i] + Math.sin(sim.face[i]) * 10, az = sim.z[i] + Math.cos(sim.face[i]) * 10;
+  if (touch) {
+    if (Math.hypot(mx, mz) > 0.1) { ax = sim.x[i] + mx * 10; az = sim.z[i] + mz * 10; }
+    let bd = 24 * 24; // thumbs get help: aim at the nearest infected
+    sim.near(sim.x[i], sim.z[i], 24, (k, d2) => { if (d2 < bd && sim.clear(sim.x[i], sim.z[i], sim.x[k], sim.z[k])) { bd = d2; ax = sim.x[k]; az = sim.z[k]; } }, 2);
+  } else { const g = view.ground(pointer.x, pointer.y); if (g) { ax = g.x; az = g.z; } }
+  sim.send({ t: 'control', uid: driving, mx, mz, run: touch ? stick.run : !keys.has('ShiftLeft'), act: stick.act || keys.has('KeyE') || (!touch && held && button === 0), ax, az });
 }
 
-// ─── Notifications ───
-function showNotification(text: string, type: string): void {
-  const div = document.createElement('div');
-  div.className = `notification ${type}`;
-  div.textContent = text;
-  notificationContainer.appendChild(div);
-  setTimeout(() => {
-    if (div.parentNode) notificationContainer.removeChild(div);
-  }, 3500);
+// ---------- buttons ----------
+
+function togglePause(): void { paused = !paused; refreshButtons(); }
+function setSpeed(d: number): void { speed = SPEEDS[Math.min(2, Math.max(0, SPEEDS.indexOf(speed) + d))]; refreshButtons(); }
+function lockdown(): void { sim.send({ t: 'lockdown', on: !sim.lockdown }); if (paused) obeyNow(); audio.play('alarm'); coachDid('lock'); setTimeout(refreshButtons, 60); }
+function refreshButtons(): void {
+  $('#b-pause').innerHTML = paused ? ICON.play : ICON.pause; $('#b-pause').setAttribute('aria-label', paused ? 'Play' : 'Pause'); $('#b-pause').setAttribute('aria-pressed', String(paused));
+  $('#b-speed').textContent = `${speed}×`; $('#b-speed').setAttribute('aria-label', `Speed ${speed} times`);
+  $('#b-mute').innerHTML = audio.muted ? ICON.mute : ICON.sound; $('#b-mute').setAttribute('aria-label', audio.muted ? 'Turn sound on' : 'Turn sound off');
+  $('#b-menu').innerHTML = ICON.menu; $('#b-menu').setAttribute('aria-label', 'Menu'); $('#b-lock').innerHTML = ICON.lock; $('#b-lock').setAttribute('aria-label', 'Lockdown'); $('#b-lock').setAttribute('aria-pressed', String(sim?.lockdown ?? false));
+}
+function menu(): void {
+  paused = true; refreshButtons();
+  const rows = sim.side === 'watch' ? [] : [['1 to 7', 'Pick a sign, then click the city. Hold Shift to place more than one.'], ['Click', 'Select a squad or a person. With a squad selected, click to send it.'], ['L', 'Lockdown: people stay in and brace their doors. No one goes to the landing zones.']];
+  $('.keys').innerHTML = [...rows, ['F', 'Step into the person you selected'], ['Drag', 'Move the map'], ['Right drag, two fingers', 'Turn and tilt'], ['Space', 'Pause. You can still give orders.'], [', and .', 'Slower and faster']].map(([a, b]) => `<b>${a}</b><span>${b}</span>`).join('');
+  $<HTMLDialogElement>('#paused').showModal();
+}
+const on = (s: string, f: () => void): void => $(s).addEventListener('click', () => { audio.wake(); audio.play('tap'); f(); ($(s) as HTMLButtonElement).blur(); });
+on('#b-pause', togglePause); on('#b-speed', () => { speed = SPEEDS[(SPEEDS.indexOf(speed) + 1) % 3]; refreshButtons(); }); on('#b-mute', () => { audio.mute(!audio.muted); refreshButtons(); }); on('#b-menu', menu); on('#b-lock', lockdown);
+on('#p-yes', () => { if (planted) use(planted.x, planted.z); }); on('#p-no', () => setTool(null));
+on('#resume', () => { $<HTMLDialogElement>('#paused').close(); }); $('#paused').addEventListener('close', () => { if (playing) { paused = false; refreshButtons(); } });
+on('#restart', () => { const s = sim.side; $<HTMLDialogElement>('#paused').close(); start(s); }); on('#quit', () => { $<HTMLDialogElement>('#paused').close(); backdrop(); });
+on('#again', () => { const s = sim.side; $<HTMLDialogElement>('#end').close(); start(s); }); on('#fresh', () => { const s = sim.side; seed = 1 + Math.floor(Math.random() * 99999); $<HTMLDialogElement>('#end').close(); start(s); }); on('#home', () => { $<HTMLDialogElement>('#end').close(); backdrop(); });
+$('#share').addEventListener('click', () => { const url = `${location.origin}${location.pathname}?city=${seed}`; navigator.clipboard?.writeText(url).then(() => { $('#share').textContent = 'Copied'; }, () => { $('#share').textContent = url; }); });
+$('#end').addEventListener('cancel', (e) => e.preventDefault());
+document.querySelectorAll<HTMLButtonElement>('.mode').forEach((b) => b.addEventListener('click', () => { readSeed(); start(b.dataset.side as Side); }));
+const readSeed = (): void => { const n = parseInt($<HTMLInputElement>('#seed').value, 10); if (n > 0) seed = n; };
+on('#reroll', () => { seed = 1 + Math.floor(Math.random() * 99999); backdrop(); }); $('#seed').addEventListener('change', () => { readSeed(); backdrop(); });
+
+// ---------- first minutes ----------
+
+const say = (t: string): string => (touch ? t : t.replace(/\bTap\b/g, 'Click').replace(/\btap\b/g, 'click'));
+
+const COACH: Record<'command' | 'plague', { done: string; text: string }[]> = {
+  command: [
+    { done: 'evac', text: 'Get people out. Pick Landing zone and place it on open ground, away from the infected.' },
+    { done: 'rifle', text: 'The helicopters are loud. Drop Rifles next to the landing zone to guard it.' },
+    { done: 'move', text: 'Tap a soldier to select the squad, then tap where they should go.' },
+    { done: 'siren', text: 'A Siren pulls the infected into one place. Try it somewhere empty.' },
+    { done: 'strike', text: 'Now hit that crowd with an Air strike.' },
+  ],
+  plague: [
+    { done: 'infect', text: 'Pick Infect and tap near people walking outside.' },
+    { done: 'howl', text: 'Howl calls the horde together. Use it to gang up on a door.' },
+    { done: 'brute', text: 'A Brute breaks doors in seconds. Grow one next to a full building.' },
+  ],
+};
+function coachDid(what: string): void { if (sim.side === 'watch') return; const l = COACH[sim.side]; const at = l.findIndex((s, i) => i >= step && s.done === what); if (at >= 0) { step = at + 1; if (step >= l.length) localStorage.setItem(`zs-coach-${sim.side}`, '1'); } }
+
+// ---------- keeping the panels true ----------
+
+let lastSync = 0;
+function sync(now = false): void {
+  const t = performance.now();
+  if (!playing || (!now && t - lastSync < 120)) return;
+  lastSync = t;
+  const n = sim.count, total = n.start;
+  $('#n-safe').textContent = String(n.evacuated); $('#n-civ').textContent = String(n.civ); $('#n-zom').textContent = String(n.zom);
+  const w = (s: string, v: number): void => { $(`#bar .${s}`).style.width = `${(Math.max(0, v) / total) * 100}%`; };
+  const zom = Math.min(n.zom, total - n.evacuated - n.civ); w('safe', n.evacuated); w('civ', n.civ); w('zom', zom); w('lost', total - n.evacuated - n.civ - zom);
+  $('#tally').classList.toggle('bad', n.zom > n.civ);
+  const h = Math.floor(sim.hour), m = Math.floor((sim.hour % 1) * 6) * 10;
+  $('#time').textContent = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+  const left = HOURS * (1 - sim.time / GAME_LENGTH); $('#until').textContent = left > 1 ? `${Math.ceil(left)} h to sunrise` : 'almost sunrise';
+  $('#car').style.left = `${Math.min(97, (sim.time / GAME_LENGTH) * 100)}%`;
+  document.querySelectorAll('#road .due').forEach((e, i) => e.classList.toggle('done', !!sim.surges[i]?.done));
+  $('#money').textContent = String(Math.floor(sim.side === 'plague' ? sim.biomass : sim.supplies));
+  document.querySelectorAll<HTMLButtonElement>('.tool').forEach((b) => { const k = b.dataset.tool as ToolId; b.classList.toggle('poor', (sim.side === 'plague' ? sim.biomass : sim.supplies) < sim.price(k)); b.querySelector('.cost')!.textContent = String(sim.price(k)); b.setAttribute('aria-pressed', String(tool === k)); });
+  $('#b-lock').setAttribute('aria-pressed', String(sim.lockdown));
+
+  // what is being placed
+  const place = $('#place'), hv = hover(), bad = tool ? sim.problem(tool, hv.x, hv.z) : null, msg = t < flashUntil ? flashText : tool ? bad ?? TOOL[tool].about : '';
+  place.hidden = !msg; const p = place.querySelector('p')!; p.textContent = msg; p.className = bad || t < flashUntil ? 'no' : '';
+  $('#p-yes').hidden = !(touch && tool && planted); $('#p-no').hidden = !(touch && tool); ($('#p-yes') as HTMLButtonElement).disabled = !!bad;
+
+  // who is selected
+  const card = $('#card');
+  let html = '', cls = '';
+  const sq = sim.squads.find((s) => s.id === squad), zone = sim.evacs.find((e) => e.id === zoneId);
+  if (squad !== null && !sq) squad = null;
+  if (sq) { cls = 'sol'; html = `<div class="t"><b>${{ rifle: 'Rifle squad', flame: 'Flamer team', medic: 'Medic team' }[sq.type]}</b>${sq.arriving > 0 ? 'On its way.' : `${sq.members.length} of ${sq.size} standing, ${sq.kills} infected stopped. ${say('Tap the city to send them.')}`}</div>${sq.members.length ? '<button class="go" data-do="drive">Take control</button>' : ''}`; }
+  else if (zone) { html = `<div class="t"><b>Landing zone</b>${zone.saved} people flown out from here.</div><button class="go" data-do="close">Close it</button>`; }
+  else if (person !== null) { const i = sim.indexOf(person); if (i < 0) { person = null; } else { const q = who(sim, i); cls = q.tone; html = `<div class="t"><b>${q.name}</b>${q.line}</div><button class="go" data-do="drive">Take control</button>`; } }
+  card.hidden = !html || !!tool; if (card.dataset.h !== html) { card.dataset.h = html; card.innerHTML = html; card.className = `sign white ${cls}`; }
+
+  if (sim.side !== 'watch') { const c = COACH[sim.side][step]; const seen = localStorage.getItem(`zs-coach-${sim.side}`); $('#coach').hidden = !c || !!seen || !!tool || t < flashUntil; if (c) $('#coach').textContent = say(c.text); } else $('#coach').hidden = true;
+}
+$('#card').addEventListener('click', (e) => {
+  const what = (e.target as HTMLElement).dataset.do;
+  if (what === 'close' && zoneId !== null) { sim.send({ t: 'removeEvac', id: zoneId }); zoneId = null; sync(true); }
+  if (what === 'drive') { const s = sim.squads.find((q) => q.id === squad); drive(s ? sim.uid[s.members[0]] : person); }
+});
+
+const pins: { el: HTMLElement; x: number; z: number; until: number; surge?: number }[] = [];
+function pin(x: number, z: number, secs: number, bad: boolean, surge?: number): void {
+  const el = document.createElement('div'); el.className = `pin ${bad ? 'bad' : ''}`; el.innerHTML = '<span>!</span>'; $('#pins').append(el);
+  pins.push({ el, x, z, until: performance.now() + secs * 1000, surge });
+  const old = pins.filter((p) => p.surge === undefined);
+  if (old.length > 5) old[0].until = 0; // only the newest few, so they still mean something
+}
+function news(): void {
+  if (newsSeen > sim.news.length) newsSeen = sim.news.length;
+  for (; newsSeen < sim.news.length; newsSeen++) {
+    const n = sim.news[newsSeen], li = document.createElement('li');
+    li.innerHTML = `<button class="${n.tone}"></button>`; const b = li.firstChild as HTMLButtonElement; b.textContent = n.text;
+    if (n.x !== undefined) b.addEventListener('click', () => { view.rig.look(n.x!, n.z!, Math.min(view.rig.dist, 70)); b.blur(); });
+    $('#news').prepend(li); setTimeout(() => li.remove(), n.tone === 'bad' ? 8000 : 5500);
+    while ($('#news').children.length > (innerWidth < 760 ? 2 : 4)) $('#news').lastChild!.remove();
+    if (n.tone === 'good') audio.play('good'); else if (n.text.startsWith('Movement') || n.text.startsWith('First')) audio.play('alarm');
+    if (n.x !== undefined && n.tone === 'bad') pin(n.x, n.z!, n.text.startsWith('Movement') ? 17 / speed : 6, !n.text.startsWith('Movement'));
+  }
+  if (sim.news.length >= 80) { sim.news.splice(0, 40); newsSeen = sim.news.length; }
+}
+function placePins(): void {
+  const t = performance.now();
+  for (let i = pins.length - 1; i >= 0; i--) {
+    const p = pins[i];
+    if (t > p.until || !p.el.isConnected) { p.el.remove(); pins.splice(i, 1); continue; }
+    const s = view.project(p.x, 5, p.z); let x = s.x, y = s.y;
+    if (!s.ahead) { x = innerWidth - x; y = innerHeight; }
+    x = Math.min(innerWidth - 30, Math.max(30, x)); y = Math.min(innerHeight - 150, Math.max(110, y));
+    p.el.style.transform = `translate(${x}px, ${y}px) rotate(45deg)`;
+  }
 }
 
-// ─── Milestone checking ───
-function checkMilestones(stats: { civilians: number; zombies: number; military: number; dead: number }): void {
-  if (stats.zombies > 0 && !milestonesShown.has('first-zombie')) {
-    milestonesShown.add('first-zombie');
-    showNotification('🧟 First zombie spotted!', 'zombie');
-  }
-  if (stats.zombies >= 50 && !milestonesShown.has('zombie-50')) {
-    milestonesShown.add('zombie-50');
-    showNotification('🧟 50 zombies! The infection spreads!', 'zombie');
-  }
-  if (stats.zombies >= 100 && !milestonesShown.has('zombie-100')) {
-    milestonesShown.add('zombie-100');
-    showNotification('🧟⚠️ 100+ ZOMBIES! City in chaos!', 'death');
-  }
-  if (stats.zombies >= 200 && !milestonesShown.has('zombie-200')) {
-    milestonesShown.add('zombie-200');
-    showNotification('☠️ 200+ zombies! Extinction imminent!', 'death');
-  }
-  if (stats.civilians <= 50 && stats.civilians > 0 && !milestonesShown.has('civ-50')) {
-    milestonesShown.add('civ-50');
-    showNotification('⚠️ Only 50 civilians remain!', 'death');
-  }
-  if (stats.civilians <= 10 && stats.civilians > 0 && !milestonesShown.has('civ-10')) {
-    milestonesShown.add('civ-10');
-    showNotification('🆘 Only 10 civilians left!', 'death');
-  }
-  const day = sim.state.day;
-  if (day >= 5 && !milestonesShown.has('day-5')) {
-    milestonesShown.add('day-5');
-    showNotification('🎯 Day 5! Survivors holding on!', 'info');
-  }
-  if (day >= 10 && !milestonesShown.has('day-10')) {
-    milestonesShown.add('day-10');
-    showNotification('🏆 Day 10! Incredible survival!', 'info');
-  }
+function hover(): Hover {
+  const g = planted ?? (touch ? null : view.ground(pointer.x, pointer.y)) ?? { x: 999, z: 999 };
+  return { tool, x: g.x, z: g.z, ok: tool ? !sim.problem(tool, g.x, g.z) : true, squad, uid: person, order: squad !== null && !touch && !tool };
 }
 
-// ─── Fixed-timestep accumulator ───
-// Prevents browser freezing by capping simulation steps per frame.
-const FIXED_DT = 1 / 60;         // 16.67ms per sim step (60 Hz)
-const MAX_SIM_STEPS = 16;         // max sim steps per animation frame (~16x max eff. speed)
-const FRAME_BUDGET_MS = 40;       // hard time budget per frame (ms)
-
-// ─── Game Loop ───
-let lastTime = 0;
-let prevZombieCount = 0;
-let prevCivilianCount = 400;
-let deathShakeCooldown = 0;
-let accumulator = 0;
-
-function gameLoop(time: number): void {
-  const rawDt = Math.min((time - lastTime) / 1000, 0.05);
-  lastTime = time;
-
-  let effectiveSpeed = speed;
-  if (slowMoActive) {
-    slowMoTimer -= rawDt;
-    effectiveSpeed = speed * SLOW_MO_FACTOR;
-    if (slowMoTimer <= 0) {
-      slowMoActive = false;
-      effectiveSpeed = speed;
-      firstInfectionFlash.classList.remove('active');
-    }
-  }
-
-  // ─── Fixed-timestep simulation with frame budgeting ───
-  if (!paused) {
-    accumulator += rawDt * effectiveSpeed;
-    // Clamp to avoid spiral of death (prevents browser hang after resume)
-    accumulator = Math.min(accumulator, FIXED_DT * MAX_SIM_STEPS * 2);
-
-    const frameStart = performance.now();
-    let steps = 0;
-    let budgetThrottled = false;
-    while (accumulator >= FIXED_DT && steps < MAX_SIM_STEPS) {
-      sim.tick(FIXED_DT);
-      accumulator -= FIXED_DT;
-      steps++;
-
-      // Hard budget check: if we've spent too long on sim this frame,
-      // bail out and let the browser breathe. Remaining accumulator
-      // carries to the next frame.
-      if (performance.now() - frameStart > FRAME_BUDGET_MS) {
-        budgetThrottled = true;
-        break;
-      }
-    }
-
-    // If we hit the step cap or budget, remaining accumulator will
-    // be processed next frame — the sim is running behind realtime.
-    const simThrottled = steps >= MAX_SIM_STEPS || budgetThrottled;
-    if (simThrottled && speed > 1) {
-      speedDisplay.style.color = '#ffaa00';
-      speedDisplay.textContent = `${speed}x ⏳`;
-    } else {
-      speedDisplay.style.color = '';
-      speedDisplay.textContent = `${speed}x`;
-    }
-  } else {
-    // When paused, drain sub-frame accumulator to avoid time skip on resume
-    accumulator = 0;
-  }
-
-  // ─── Dramatic popup messages (poll simulation events) ───
-  processDramaticPopups(sim);
-
-  // ─── First infection detection & slow-mo + auto-camera ───
-  const currentInfected = sim.state.stats.totalInfected;
-  if (currentInfected > 0 && !firstInfectionShown) {
-    firstInfectionShown = true;
-    // Auto-camera: find the bitten civilian and pan to them
-    const bitten = sim.state.entities.find(e => e.type === 'civilian' && e.turnTimer > 0);
-    if (bitten) {
-      autoCamTarget = { x: bitten.x, z: bitten.z };
-      autoCamTimer = autoCamDuration;
-      autoCamZoom = 1;
-    }
-    if (!slowMoActive && !paused) {
-      slowMoActive = true;
-      slowMoTimer = SLOW_MO_DURATION;
-      firstInfectionFlash.classList.add('active');
-      showNotification('⚠ FIRST INFECTION! Zombie outbreak!', 'death');
-    }
-  }
-
-  const stats = sim.state.stats;
-  const zombieDelta = stats.zombies - prevZombieCount;
-  if (zombieDelta > 3 && !slowMoActive) {
-    const zombies = sim.state.entities.filter(e => e.type === 'zombie' && e.state !== 'dead');
-  }
-
-  const civDelta = prevCivilianCount - stats.civilians;
-  deathShakeCooldown -= rawDt;
-
-  prevZombieCount = stats.zombies;
-  prevCivilianCount = stats.civilians;
-  checkMilestones(stats);
-
-  // ─── Danger overlay ───
-  if (stats.zombies > stats.civilians + stats.military && stats.zombies > 5) {
-    dangerOverlay.classList.add('active');
-  } else {
-    dangerOverlay.classList.remove('active');
-  }
-
-  // ─── Game over screen ───
-  if (sim.state.gameOver) {
-    gameOverDiv.style.display = 'flex';
-    const box = gameOverDiv.querySelector('.gameover-box') as HTMLElement;
-    if (box) {
-      const s = sim.state.stats;
-      const won = sim.state.gameOverReason.includes('SAVED') || sim.state.gameOverReason.includes('eliminated');
-      const turnedPct = s.civilians > 0 ? Math.round((s.civiliansTurned / (s.civiliansTurned + s.civilians)) * 100) : 100;
-      box.className = 'gameover-box';
-      if (won) box.classList.add('win');
-      box.innerHTML = `
-        <div class="go-title">${sim.state.gameOverReason}</div>
-        <div class="go-stats">
-          <span class="go-line">📅 Day ${sim.state.day} &middot; ${sim.state.totalTime.toFixed(0)}s elapsed</span>
-          <span class="go-line">👥 Population: 400 &rarr; <span class="${s.civilians > 0 ? 'go-civ' : 'go-loss'}">${s.civilians} civil${s.civilians > 0 ? 'ians' : 'ian'}</span> &middot; ${s.zombies} zombie${s.zombies !== 1 ? 's' : ''} &middot; ${s.military} soldier${s.military !== 1 ? 's' : ''}</span>
-          <span class="go-line">🧟 Total infected: <span class="go-loss">${s.totalInfected}</span> &middot; ${s.civiliansTurned} turned &middot; ${s.civiliansStarved} starved &middot; ${s.zombiesKilledByMilitary} killed by military</span>
-          <span class="go-line">💀 Total dead: ${s.dead} (${turnedPct}% of population)</span>
-        </div>
-      `;
-    }
-  } else {
-    gameOverDiv.style.display = 'none';
-  }
-
-  // ─── Update HUD ───
-  statDay.textContent = String(sim.state.day);
-  const hour = Math.floor(sim.state.timeOfDay * 24);
-  const min = Math.floor((sim.state.timeOfDay * 24 - hour) * 60);
-  statTime.textContent = `${String(hour).padStart(2, '0')}:${String(min).padStart(2, '0')}`;
-  statCiv.textContent = String(stats.civilians);
-  statZom.textContent = String(stats.zombies);
-  statMil.textContent = String(stats.military);
-  statDead.textContent = String(stats.dead);
-
-  // Chaos meter
-  if (statChaos) {
-    const chaos = sim.state.chaosLevel;
-    statChaos.textContent = `${chaos}%`;
-    (statChaos.parentElement as HTMLElement)?.style.setProperty('--chaos-color',
-      chaos > 70 ? '#ff4444' : chaos > 40 ? '#ffaa00' : '#44ff44');
-  }
-
-  // Starving count
-  if (statStarving) statStarving.textContent = String(sim.state.starvingCount);
-
-  // Death breakdown
-  if (statStarved) statStarved.textContent = String(sim.state.stats.civiliansStarved || 0);
-  if (statTurned) statTurned.textContent = String(sim.state.stats.civiliansTurned || 0);
-  if (statKilled) statKilled.textContent = String(sim.state.stats.zombiesKilledByMilitary || 0);
-
-  // ─── Stat box alerts ───
-  const zombieBox = document.querySelector('.zombie-stat') as HTMLElement;
-  if (zombieBox) {
-    if (stats.zombies > stats.civilians && stats.zombies > 5) {
-      zombieBox.classList.add('zombie-alert');
-    } else {
-      zombieBox.classList.remove('zombie-alert');
-    }
-  }
-
-  // ─── Auto-camera: smooth pan to events ───
-  if (autoCamTimer > 0) {
-    autoCamTimer -= rawDt;
-    if (autoCamTarget) {
-      const target = renderer.controls.target;
-      target.x += (autoCamTarget.x - target.x) * 0.04;
-      target.z += (autoCamTarget.z - target.z) * 0.04;
-      target.y = Math.max(target.y + (1.5 - target.y) * 0.02, 1);
-      const cam = renderer.camera.position;
-      const idealDist = 20 + autoCamZoom * 15;
-      const dx = cam.x - target.x;
-      const dz = cam.z - target.z;
-      const dist = Math.sqrt(dx * dx + dz * dz);
-      if (dist > idealDist) {
-        cam.x -= dx * 0.02;
-        cam.z -= dz * 0.02;
-      }
-    }
-  }
-
-  updateEvents();
-  drawChart();
-  renderer.update(sim.state, rawDt);
-
-  requestAnimationFrame(gameLoop);
+function ended(): void {
+  const r = sim.over!, n = sim.count, pct = Math.round(r.share * 100), plague = sim.side === 'plague';
+  audio.play(r.won ? 'win' : 'lose'); if (driving !== null) drive(null);
+  const key = `zs-best-${sim.side}-${sim.level}`, score = plague ? 100 - pct : pct, best = Number(localStorage.getItem(key) ?? -1); if (score > best && sim.side !== 'watch') localStorage.setItem(key, String(score));
+  const box = $('#end .sign'); box.className = `sign ${r.won ? 'green' : 'red'}`;
+  $('#end h2').textContent = plague ? (r.won ? 'The city is yours' : r.reason === 'contained' ? 'You were wiped out' : 'Sunrise came too soon') : r.reason === 'fallen' ? (r.won ? 'The city fell, but most got out' : 'The city has fallen') : r.reason === 'contained' ? 'Outbreak contained' : r.won ? 'The city made it to sunrise' : 'Sunrise, but at a terrible price';
+  $('#end .sum').textContent = `${r.saved} of ${n.start} people survived, ${pct}%.${sim.side !== 'watch' && best >= 0 ? (score > best ? ' Your best yet.' : ` Your best is ${best}%${plague ? ' infected or lost' : ''}.`) : ''}`;
+  $('#end dl').innerHTML = [[n.evacuated, 'flown out'], [n.killed, 'infected stopped'], [n.cured, 'cured'], [n.peak, 'largest horde']].map(([a, b]) => `<div><dt>${b}</dt><dd>${a}</dd></div>`).join('');
+  const c = $<HTMLCanvasElement>('#graph').getContext('2d')!, W = 640, H = 150, l = sim.history, top = n.start; c.clearRect(0, 0, W, H);
+  const area = (f: (h: { civ: number; zom: number }) => number, color: string): void => { c.fillStyle = color; c.beginPath(); c.moveTo(0, H); l.forEach((h, i) => c.lineTo((i / Math.max(1, l.length - 1)) * W, H - (f(h) / top) * (H - 8))); c.lineTo(W, H); c.fill(); };
+  area((h) => h.civ, '#f7a823'); area((h) => h.zom, '#83cc1e');
+  c.font = '800 15px Overpass'; c.fillStyle = '#14161a'; if ((l[Math.floor(l.length * 0.1)]?.civ ?? 0) / top > 0.3) c.fillText('people', 12, H - 14);
+  $('#share').textContent = 'Copy link'; setTimeout(() => { if (sim.over) $<HTMLDialogElement>('#end').showModal(); }, 900);
 }
 
-// ─── Controls ───
+// ---------- sound follows the camera ----------
 
-speedSlider.addEventListener('input', () => {
-  speed = parseFloat(speedSlider.value);
-  speedDisplay.textContent = `${speed}x`;
-});
-
-btnPause.addEventListener('click', () => {
-  paused = !paused;
-  btnPause.textContent = paused ? '▶ Play' : '⏸ Pause';
-  btnPause.classList.toggle('active', paused);
-});
-
-btnReset.addEventListener('click', () => {
-  sim.reset();
-  renderer.reset();
-  renderer.buildCity(sim.state);
-  const goDiv = document.getElementById('gameover')!;
-  goDiv.style.display = 'none';
-  paused = false;
-  btnPause.textContent = '⏸ Pause';
-  btnPause.classList.remove('active');
-  speed = 1;
-  speedSlider.value = '1';
-  speedDisplay.textContent = '1x';
-  slowMoActive = false;
-  slowMoTimer = 0;
-  firstInfectionShown = false;
-  milestonesShown.clear();
-  prevZombieCount = 0;
-  prevCivilianCount = 400;
-  lastEventCount = 0;
-  lastDramaticEventIndex = 0;
-  shownDramatic.clear();
-  const dramaticEl = document.getElementById('dramatic-popup');
-  if (dramaticEl) {
-    dramaticEl.style.opacity = '0';
-    dramaticEl.style.animation = 'none';
-  }
-});
-
-btnCamera.addEventListener('click', () => {
-  const modes = ['orbit', 'top', 'close'] as const;
-  cameraMode = modes[(modes.indexOf(cameraMode) + 1) % modes.length];
-  btnCamera.textContent = `🎥 ${cameraMode.charAt(0).toUpperCase() + cameraMode.slice(1)}`;
-
-  const target = new THREE.Vector3(0, 0, 0);
-  if (cameraMode === 'top') {
-    renderer.camera.position.set(0, 55, 0.1);
-  } else if (cameraMode === 'close') {
-    renderer.camera.position.set(15, 8, 15);
-  } else {
-    renderer.camera.position.set(40, 35, 40);
-  }
-  renderer.controls.target.copy(target);
-});
-
-// Keyboard
-document.addEventListener('keydown', (e) => {
-  if (e.key === ' ' || e.key === 'Space') {
-    e.preventDefault();
-    btnPause.click();
-  }
-  if (e.key === 'r' || e.key === 'R') btnReset.click();
-  if (e.key === 'c' || e.key === 'C') btnCamera.click();
-
-  // Legend toggle
-  if (e.key === 'l' || e.key === 'L') {
-    legendVisible = !legendVisible;
-    legendPanel.classList.toggle('visible', legendVisible);
-    legendTimer = 0; // Reset timer when manually toggled
-  }
-
-  const num = parseInt(e.key);
-  if (num >= 1 && num <= 9) {
-    speed = num; speedSlider.value = String(num); speedDisplay.textContent = `${num}x`;
-  }
-  if (e.key === '0') { speed = 10; speedSlider.value = '10'; speedDisplay.textContent = '10x'; }
-
-  // Arrow key panning
-  const panAmount = 2;
-  if (e.key === 'ArrowUp') {
-    renderer.controls.target.y += panAmount;
-  }
-  if (e.key === 'ArrowDown') {
-    renderer.controls.target.y -= panAmount;
-  }
-  if (e.key === 'ArrowLeft') {
-    renderer.controls.target.x -= panAmount;
-    renderer.camera.position.x -= panAmount;
-  }
-  if (e.key === 'ArrowRight') {
-    renderer.controls.target.x += panAmount;
-    renderer.camera.position.x += panAmount;
-  }
-});
-
-// ─── Click-to-inspect ───
-const raycasterLocal = new THREE.Raycaster();
-const mouseLocal = new THREE.Vector2();
-
-renderer.renderer.domElement.addEventListener('click', (event: MouseEvent) => {
-  const rect = renderer.renderer.domElement.getBoundingClientRect();
-  mouseLocal.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
-  mouseLocal.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
-
-  raycasterLocal.setFromCamera(mouseLocal, renderer.camera);
-
-  const objects: THREE.Object3D[] = [];
-  for (const group of renderer['entityMeshes'].values()) {
-    objects.push(group);
-  }
-
-  const intersects = raycasterLocal.intersectObjects(objects, true);
-
-  if (intersects.length > 0) {
-    const hitObject = intersects[0].object;
-    let group: THREE.Object3D = hitObject;
-    while (group.parent && group.parent.type !== 'Scene') {
-      group = group.parent;
-    }
-
-    let foundId: number | null = null;
-    for (const [id, g] of renderer['entityMeshes'].entries()) {
-      if (g === group || g === group.parent) {
-        foundId = id;
-        break;
-      }
-    }
-
-    if (foundId !== null) {
-      const entity = sim.state.entities.find(e => e.id === foundId);
-      if (entity) {
-        showEntityPopup(entity, event.clientX, event.clientY);
-        return;
-      }
-    }
-  }
-
-  entityPopup.classList.remove('active');
-});
-
-function showEntityPopup(entity: { id: number; type: string; state: string; kills?: number; ammo?: number; ammoInMag?: number; isReloading?: boolean; hunger?: number; turnTimer?: number }, x: number, y: number): void {
-  const typeLabel = entity.type.charAt(0).toUpperCase() + entity.type.slice(1);
-  let html = `<div class="popup-title" style="color: ${entity.type === 'zombie' ? '#33ff33' : entity.type === 'military' ? '#ff3333' : '#4499ff'}">${typeLabel} #${entity.id}</div>`;
-  html += `<div class="popup-row"><span class="label">State</span><span class="value">${entity.state}</span></div>`;
-  if (entity.type === 'military') {
-    const kills = (entity as any).kills || 0;
-    html += `<div class="popup-row"><span class="label">Kills</span><span class="value">${kills}</span></div>`;
-    const ammoInMag = (entity as any).ammoInMag ?? 0;
-    const ammo = (entity as any).ammo ?? 0;
-    const reloading = (entity as any).isReloading ? 'RELOADING' : `${ammoInMag}/${ammo}`;
-    html += `<div class="popup-row"><span class="label">Ammo</span><span class="value">${reloading}</span></div>`;
-  }
-  if (entity.type === 'civilian') {
-    const hunger = (entity as any).hunger ?? 0;
-    html += `<div class="popup-row"><span class="label">Hunger</span><span class="value">${Math.round(hunger)}</span></div>`;
-  }
-
-  entityPopup.innerHTML = html;
-  entityPopup.style.left = `${Math.min(x + 10, window.innerWidth - 140)}px`;
-  entityPopup.style.top = `${Math.min(y + 10, window.innerHeight - 100)}px`;
-  entityPopup.classList.add('active');
+view.onFx = (f) => {
+  if (!playing) return;
+  const s = view.project(f.x, 1, f.z), d = Math.hypot(f.x - view.rig.x, f.z - view.rig.z), v = Math.max(0, 1 - d / (45 + view.rig.dist)) * Math.min(1, 65 / view.rig.dist + 0.25);
+  const pan = Math.max(-0.9, Math.min(0.9, (s.x / innerWidth) * 2 - 1));
+  if (f.k === 'end') return;
+  audio.play(f.k, f.k === 'boom' || f.k === 'surge' || f.k === 'collapse' ? Math.max(0.3, v) : v * v, pan);
+};
+let groan = 0;
+function ambience(): void {
+  let near = 0, zed = 0;
+  for (const e of sim.evacs) { const far = e.phase === 'loading' ? 0 : e.phase === 'coming' ? e.t / 4 : (9 - e.t) / 3; near = Math.max(near, (1 - Math.min(1, far)) * Math.max(0, 1 - Math.hypot(e.x - view.rig.x, e.z - view.rig.z) / 110)); }
+  for (const e of sim.drops) near = Math.max(near, 0.7 * Math.max(0, 1 - Math.hypot(e.x - view.rig.x, e.z - view.rig.z) / 110));
+  sim.near(view.rig.x, view.rig.z, 26, () => zed++, 2);
+  audio.mood(playing ? Math.min(1, sim.count.zom / 220 + zed / 90) : 0, playing ? near : 0, playing && !paused);
+  if (playing && !paused && zed && performance.now() > groan) { groan = performance.now() + 500 + 2600 / Math.sqrt(zed); audio.play('groan', Math.min(1, 0.35 + zed / 40) * Math.min(1, 50 / view.rig.dist), Math.random() - 0.5); }
 }
 
-// Hover hint
-const hintDiv = document.createElement('div');
-hintDiv.style.cssText = `
-  position: absolute; bottom: 60px; left: 50%; transform: translateX(-50%);
-  color: rgba(255,255,255,0.3); font-size: 11px; pointer-events: none;
-  text-align: center; font-family: monospace;
-`;
-hintDiv.textContent = '🖱 Drag=orbit · Scroll=zoom · Click=inspect · ←→↑↓=pan · Space=pause · R=reset · L=legend · 1-9=speed · C=camera';
-document.getElementById('ui-overlay')!.appendChild(hintDiv);
+// ---------- the loop ----------
 
-// Auto-fade hint after 8 seconds
-setTimeout(() => {
-  hintDiv.style.transition = 'opacity 1s ease';
-  hintDiv.style.opacity = '0';
-}, 8000);
+let last = performance.now(), acc = 0, slow = 0, frames = 0, since = last;
+function tune(ms: number): void {
+  // slide the resolution to hold a steady rate; drop the glow if that is not enough
+  slow += (ms - slow) * 0.04;
+  if (query.has('q')) return;
+  if (++frames < 90) return;
+  const cool = performance.now() - since > 1600;
+  if (!cool || document.hidden) return;
+  if (slow > 21 && view.scale > 0.65) { view.scale = Math.max(0.65, view.scale - 0.12); view.resize(innerWidth, innerHeight); since = performance.now(); }
+  else if (slow > 26 && view.tier.name !== 'low' && view.scale <= 0.65) { localStorage.setItem('zs-tier', view.tier.name === 'high' ? 'mid' : 'low'); since = Infinity; }
+  else if (slow < 13 && view.scale < 1) { view.scale = Math.min(1, view.scale + 0.06); view.resize(innerWidth, innerHeight); since = performance.now() + 2500; }
+}
+function loop(now: number): void {
+  requestAnimationFrame(loop);
+  const real = now - last; last = now;
+  const dt = Math.min(0.1, real / 1000);
+  if (playing && !paused) tune(real);
+  const rate = playing ? (paused || sim.over ? 0 : speed) : 0.7;
+  if (playing && driving === null) {
+    const k = dt * 1.3 * innerHeight;
+    const x = +(keys.has('KeyD') || keys.has('ArrowRight')) - +(keys.has('KeyA') || keys.has('ArrowLeft')), y = +(keys.has('KeyS') || keys.has('ArrowDown')) - +(keys.has('KeyW') || keys.has('ArrowUp'));
+    if (x || y) view.rig.pan(-x * k, -y * k, innerHeight);
+    view.rig.yaw += (+keys.has('KeyQ') - +keys.has('KeyE')) * dt * 1.8;
+    if (keys.has('Equal') || keys.has('NumpadAdd')) view.rig.zoom(1 - dt * 1.4); if (keys.has('Minus') || keys.has('NumpadSubtract')) view.rig.zoom(1 + dt * 1.4);
+  } else if (!playing) { view.rig.yaw += dt * 0.035; if (sim.over) backdrop(); }
+  acc += dt * rate;
+  const t0 = performance.now();
+  if (rate) steer();
+  while (acc >= DT) { acc -= DT; boss?.update(); sim.step(); if (performance.now() - t0 > 40) { acc = 0; break; } }
+  if (playing) { news(); sync(); if (sim.over && !paused) { paused = true; ended(); } }
+  ambience();
+  view.hurt += (((playing && sim.count.zom > sim.count.civ * 1.2 && sim.side !== 'plague') ? 0.6 : 0) - view.hurt) * dt;
+  view.frame(sim, rate ? acc / DT : 1, dt, dt * rate, playing ? hover() : { tool: null, x: 0, z: 0, ok: true, squad: null, uid: null });
+  placePins();
+}
 
-// ─── Start ───
-requestAnimationFrame(gameLoop);
-console.log('🧟 Zombie Outbreak Simulator v7 loaded!');
-console.log('  Space=Pause  R=Reset  C=Camera  L=Legend  Arrows=Pan  1-9=Speed  Click=Inspect');
+if (typeof WebGL2RenderingContext === 'undefined') $('#where').textContent = 'This browser has no WebGL 2, which the city needs.';
+view.resize(innerWidth, innerHeight); refreshButtons(); backdrop(); requestAnimationFrame(loop);
+/** for tests and the curious */
+(window as unknown as { zs: unknown }).zs = { get sim() { return sim; }, view, start, get frame() { return slow; }, speed: (s: number) => { speed = s; }, get playing() { return playing; } };
